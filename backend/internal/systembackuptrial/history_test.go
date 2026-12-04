@@ -20,16 +20,67 @@ import (
 
 const historyFixture = `{"format":"clawmanager-trial-hermes-history.v1","user_id":1,"instance_id":7,"transcript_sha256":"ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01","sessions":[{"id":"session","messages":[{"role":"user","content":"fixture prompt"},{"role":"assistant","content":"fixture reply"}]}]}`
 
+const nativeHistoryFixture = `{"format":"clawmanager-trial-opencode-history.v1","user_id":1,"instance_id":7,
+"source_root":"/project","transcript_sha256":"ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01",
+"sessions":[{"info":{"id":"ses_parent","location":{"directory":"/project"}},"messages":[]},
+{"info":{"id":"ses_child","parentID":"ses_parent","location":{"directory":"/project/p"}},
+"messages":[{"id":"msg_question","type":"user","text":"fixture prompt"}]}]}`
+
+const legacyOpenCodeHistoryFixture = `{"format":"clawmanager-trial-opencode-history.v1","storage":"legacy-sqlite-v1","user_id":1,"instance_id":7,
+"source_root":"/project","transcript_sha256":"ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01",
+"sessions":[{"info":{"id":"ses_parent","location":{"directory":"/project"},"legacy_project":{"id":"0123456789abcdef0123456789abcdef01234567","directory":"/project"}},"messages":[]},
+{"info":{"id":"ses_child","parentID":"ses_parent","location":{"directory":"/project/p"},"legacy_project":{"id":"0123456789abcdef0123456789abcdef01234567","directory":"/project"}},
+"messages":[{"id":"msg_question","type":"user","info":{"id":"msg_question","sessionID":"ses_child","role":"user"},
+"parts":[{"id":"prt_question","sessionID":"ses_child","messageID":"msg_question","type":"text","text":"fixture prompt"}]}]}]}`
+
+const openClawHistoryFixture = `{"format":"clawmanager-trial-openclaw-history.v1","user_id":1,"instance_id":7,
+"source_root":"/project","transcript_sha256":"ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01",
+"sessions":[{"id":"main:session-one","agent":"main","session":"session-one","keys":["agent:main:main"],
+"events":[{"type":"session","id":"session-one"},{"type":"message","id":"question","message":{"role":"user"}}]}]}`
+
+const deepSeekHistoryFixture = `{"format":"clawmanager-trial-deepseek-harness-history.v1","user_id":1,"instance_id":7,
+"source_root":"/project","transcript_sha256":"ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01ab01",
+"sessions":[{"header":{"id":"child","parentSession":"parent","origin":"subagent","version":4,"cwd":"/project/p","isSeeded":false,"createdAt":42},
+"inheritedEventCount":0,"events":[{"seq":0,"type":"user/message","text":"fixture prompt"}]},
+{"header":{"id":"parent","version":4,"cwd":"/project","isSeeded":false,"createdAt":41},"inheritedEventCount":0,"events":[]}],
+"attachments":[{"data":"YWJj","sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}]}`
+
 func TestTrialTransfersSealedContentAndLegacyArtifacts(t *testing.T) {
 	ctx := context.Background()
-	snapshot := historySQLFixture()
-	digest, err := domain.Digest(snapshot)
-	if err != nil {
-		t.Fatal(err)
-	}
 	master := bytes.Repeat([]byte{0x21}, 32)
-	for _, variant := range []string{"legacy", "hermes", "workspace", "combined", "misbound_history", "misbound_workspace"} {
+	for _, variant := range []string{"legacy", "hermes", "workspace", "combined", "native_combined", "openclaw_combined", "deepseek_combined",
+		"hermes_pro", "opencode_pro", "opencode_legacy_pro", "openclaw_pro", "deepseek_pro", "misbound_pro_owner", "misbound_pro_mode",
+		"misbound_pro_location", "misbound_native_pro_mode", "misbound_native_pro_runtime", "misbound_native_pro_root",
+		"misbound_native", "misbound_history", "misbound_workspace"} {
 		t.Run(variant, func(t *testing.T) {
+			native := strings.Contains(variant, "native") || strings.HasPrefix(variant, "opencode_") ||
+				strings.HasPrefix(variant, "openclaw_") || strings.HasPrefix(variant, "deepseek_")
+			runtime, nativeFixture, sessionCount := "opencode", nativeHistoryFixture, 2
+			if variant == "opencode_legacy_pro" {
+				nativeFixture = legacyOpenCodeHistoryFixture
+			}
+			if strings.HasPrefix(variant, "openclaw_") {
+				runtime, nativeFixture, sessionCount = "openclaw", openClawHistoryFixture, 1
+			}
+			if strings.HasPrefix(variant, "deepseek_") {
+				runtime, nativeFixture, sessionCount = "deepseek-harness", deepSeekHistoryFixture, 2
+			}
+			snapshot := historySQLFixture()
+			if native {
+				snapshot = nativeHistorySQLFixture(runtime)
+			}
+			pro := strings.Contains(variant, "_pro")
+			if pro && !strings.HasSuffix(variant, "_mode") {
+				proRuntime := "hermes"
+				if native {
+					proRuntime = runtime
+				}
+				snapshot = proHistorySQLFixture(proRuntime)
+			}
+			digest, err := domain.Digest(snapshot)
+			if err != nil {
+				t.Fatal(err)
+			}
 			source, err := os.OpenRoot(t.TempDir())
 			if err != nil {
 				t.Fatal(err)
@@ -41,10 +92,19 @@ func TestTrialTransfersSealedContentAndLegacyArtifacts(t *testing.T) {
 			}
 			defer target.Close()
 			m := manifest{SourceUUID: "source-mysql", SHA256: digest, Counts: counts(snapshot)}
+			if pro && native {
+				m.NativePro = &nativeHistorySourceBinding{Runtime: runtime, historySourceBinding: historySourceBinding{UserID: 1, InstanceID: 7}}
+			} else if pro {
+				m.HermesPro = &historySourceBinding{UserID: 1, InstanceID: 7}
+			}
 			var payload, files []byte
-			if variant == "hermes" || variant == "combined" || variant == "misbound_history" {
+			if m.HermesPro != nil || variant == "hermes" || variant == "combined" || variant == "misbound_history" {
 				payload = []byte(historyFixture)
-				description, err := describeHistory(payload, snapshot)
+				binding := m.HermesPro
+				if variant == "misbound_pro_mode" {
+					binding = nil
+				}
+				description, err := describeHistory(payload, snapshot, binding)
 				if err != nil || description.Sessions != 1 || description.Messages != 2 {
 					t.Fatalf("invalid history description: %+v %v", description, err)
 				}
@@ -53,13 +113,43 @@ func TestTrialTransfersSealedContentAndLegacyArtifacts(t *testing.T) {
 				}
 				m.Hermes = &description
 			}
-			if variant == "workspace" || variant == "combined" || variant == "misbound_workspace" {
+			if native {
+				if pro && variant != "misbound_native_pro_root" {
+					nativeFixture = strings.ReplaceAll(nativeFixture, "/project", "/config/workspace")
+				}
+				payload = []byte(nativeFixture)
+				binding := m.NativePro
+				if variant == "misbound_native_pro_mode" {
+					binding = nil
+				}
+				description, err := describeNativeHistory(payload, runtime, snapshot, nil, binding)
+				if err != nil || description.Sessions != sessionCount || description.Messages != 1 {
+					t.Fatalf("invalid native history description: %+v %v", description, err)
+				}
+				if variant == "misbound_native" {
+					description.UserID++
+				}
+				if variant == "misbound_native_pro_runtime" {
+					m.NativePro.Runtime = "openclaw"
+				}
+				m.NativeHistory = &description
+			}
+			if pro || variant == "workspace" || variant == "combined" || variant == "native_combined" || variant == "openclaw_combined" || variant == "deepseek_combined" || variant == "misbound_workspace" {
 				var description workspaceManifest
 				files, description = workspaceFixture(t)
 				if variant == "misbound_workspace" {
 					description.InstanceID++
 				}
+				if native {
+					description.Runtime = runtime
+				}
+				if pro && variant != "misbound_pro_location" {
+					description.RelativeDir = "home/workspace"
+				}
 				m.Workspace = &description
+			}
+			if variant == "misbound_pro_owner" {
+				m.HermesPro.UserID++
 			}
 			id := newID()
 			b := binding(id)
@@ -103,11 +193,22 @@ func TestTrialTransfersSealedContentAndLegacyArtifacts(t *testing.T) {
 			preview := service.checkRestoreArtifact(ctx, id)
 			wantMissing := map[string]string{
 				"hermes": "hermes_history", "combined": "hermes_history", "workspace": "workspace_files",
+				"native_combined": "native_history", "openclaw_combined": "native_history", "deepseek_combined": "native_history", "misbound_native": "restore_artifact_readback",
 				"misbound_history": "restore_artifact_readback", "misbound_workspace": "restore_artifact_readback",
+				"misbound_pro_owner":       "restore_artifact_readback",
+				"misbound_native_pro_mode": "restore_artifact_readback", "misbound_native_pro_runtime": "restore_artifact_readback",
+				"misbound_native_pro_root": "restore_artifact_readback",
+				"misbound_pro_mode":        "restore_artifact_readback", "misbound_pro_location": "restore_artifact_readback",
 			}[variant]
 			wantReadback := !strings.HasPrefix(variant, "misbound_")
+			if pro && wantReadback {
+				wantMissing = "isolation"
+			}
 			if preview.BackupID != id || preview.Missing != wantMissing || preview.Readback != wantReadback {
 				t.Fatalf("unexpected artifact preflight: %+v", preview)
+			}
+			if native && wantReadback && (preview.NativeHistory == nil || preview.NativeHistory.Runtime != runtime || preview.Files == nil) {
+				t.Fatalf("combined native receipt is incomplete: %+v", preview)
 			}
 			if (wantReadback && preview.CiphertextSHA256 != receipt.SHA256) || (!wantReadback && preview.CiphertextSHA256 != "") {
 				t.Fatalf("preflight advertised the wrong ciphertext digest: %+v", preview)
@@ -138,22 +239,167 @@ func TestTrialTransfersSealedContentAndLegacyArtifacts(t *testing.T) {
 				t.Fatal(err)
 			}
 			bundle, err := store.snapshot(ctx, id, imported, master)
-			if variant == "misbound_history" || variant == "misbound_workspace" {
+			if !wantReadback {
 				if !errors.Is(err, errReadback) {
 					t.Fatalf("misbound history accepted: %v", err)
 				}
 				return
 			}
-			if err != nil || bundle.manifest.SHA256 != digest || !bytes.Equal(bundle.hermes, payload) || !bytes.Equal(bundle.workspace, files) {
+			if err != nil || bundle.manifest.SHA256 != digest || !bytes.Equal(bundle.history, payload) || !bytes.Equal(bundle.workspace, files) {
 				t.Fatalf("target readback did not match the original artifact: %v", err)
 			}
 		})
 	}
 }
 
+func openCodeHistorySQLFixture() domain.Snapshot {
+	return nativeHistorySQLFixture("opencode")
+}
+
+func nativeHistorySQLFixture(runtime string) domain.Snapshot {
+	snapshot := historySQLFixture()
+	for _, table := range snapshot.Tables {
+		if table.Name == "instances" {
+			table.Rows[0]["type"] = domain.Text(runtime)
+		}
+	}
+	return snapshot
+}
+
+func TestOpenClawHistoryCaptureChecksOwnerAndSelectedAgent(t *testing.T) {
+	selection := &historySessionSelection{historySourceBinding: historySourceBinding{UserID: 1, InstanceID: 7}, SessionIDs: []string{"main:session-one"}}
+	snapshot := nativeHistorySQLFixture("openclaw")
+	manifest, err := describeNativeHistory([]byte(openClawHistoryFixture), "openclaw", snapshot, selection, nil)
+	if err != nil || manifest.Runtime != "openclaw" || manifest.Sessions != 1 || manifest.Messages != 1 {
+		t.Fatalf("valid OpenClaw capture could not be read: %v, %+v", err, manifest)
+	}
+	for name, raw := range map[string]string{
+		"wrong agent":     strings.Replace(openClawHistoryFixture, `"agent":"main"`, `"agent":"other"`, 1),
+		"wrong key":       strings.Replace(openClawHistoryFixture, `"agent:main:main"`, `"agent:other:main"`, 1),
+		"wrong header":    strings.Replace(openClawHistoryFixture, `"id":"session-one"`, `"id":"session-two"`, 1),
+		"different owner": strings.Replace(openClawHistoryFixture, `"user_id":1`, `"user_id":2`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := describeNativeHistory([]byte(raw), "openclaw", snapshot, selection, nil); !errors.Is(err, errNativeHistory) {
+				t.Fatalf("invalid OpenClaw capture accepted: %v", err)
+			}
+		})
+	}
+	selection.SessionIDs[0] = "other:session-one"
+	if _, err := describeNativeHistory([]byte(openClawHistoryFixture), "openclaw", snapshot, selection, nil); !errors.Is(err, errNativeHistory) {
+		t.Fatal("OpenClaw capture accepted an unselected agent session")
+	}
+}
+
+func TestNativeHistoryCaptureChecksLineageAndWorkspace(t *testing.T) {
+	selection := &historySessionSelection{historySourceBinding: historySourceBinding{UserID: 1, InstanceID: 7}, SessionIDs: []string{"ses_child"}}
+	snapshot := openCodeHistorySQLFixture()
+	if _, err := describeNativeHistory([]byte(nativeHistoryFixture), "opencode", snapshot, selection, nil); err != nil {
+		t.Fatal(err)
+	}
+	for name, raw := range map[string]string{
+		"missing parent":     strings.Replace(nativeHistoryFixture, `"parentID":"ses_parent"`, `"parentID":"ses_missing"`, 1),
+		"unselected session": strings.Replace(nativeHistoryFixture, `"parentID":"ses_parent",`, "", 1),
+		"foreign workspace":  strings.Replace(nativeHistoryFixture, `"/project/p"`, `"/project2/p"`, 1),
+		"different instance": strings.Replace(nativeHistoryFixture, `"instance_id":7`, `"instance_id":8`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := describeNativeHistory([]byte(raw), "opencode", snapshot, selection, nil); !errors.Is(err, errNativeHistory) {
+				t.Fatalf("invalid native capture accepted: %v", err)
+			}
+		})
+	}
+	if _, err := describeNativeHistory([]byte(nativeHistoryFixture), "opencode", historySQLFixture(), selection, nil); !errors.Is(err, errNativeHistory) {
+		t.Fatal("native capture accepted a different runtime")
+	}
+	if _, err := describeNativeHistory([]byte(legacyOpenCodeHistoryFixture), "opencode", snapshot, selection, nil); err != nil {
+		t.Fatal(err)
+	}
+	for name, raw := range map[string]string{
+		"unknown storage": strings.Replace(legacyOpenCodeHistoryFixture, `"legacy-sqlite-v1"`, `"unknown-layout"`, 1),
+		"outside project": strings.Replace(legacyOpenCodeHistoryFixture, `"directory":"/project"}},"messages"`, `"directory":"/outside"}},"messages"`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := describeNativeHistory([]byte(raw), "opencode", snapshot, selection, nil); !errors.Is(err, errNativeHistory) {
+				t.Fatalf("invalid legacy native capture accepted: %v", err)
+			}
+		})
+	}
+}
+
+func TestDeepSeekHistoryCaptureChecksRelatedSessionsAndAttachments(t *testing.T) {
+	const runtime = "deepseek-harness"
+	snapshot := nativeHistorySQLFixture(runtime)
+	selection := &historySessionSelection{historySourceBinding: historySourceBinding{UserID: 1, InstanceID: 7}, SessionIDs: []string{"parent"}}
+	result, err := describeNativeHistory([]byte(deepSeekHistoryFixture), runtime, snapshot, selection, nil)
+	if err != nil || result.Sessions != 2 || result.Messages != 1 {
+		t.Fatalf("valid DeepSeek Harness capture failed: %+v %v", result, err)
+	}
+	for name, raw := range map[string]string{
+		"unselected child":   strings.Replace(deepSeekHistoryFixture, `"origin":"subagent",`, "", 1),
+		"cyclic lineage":     strings.Replace(deepSeekHistoryFixture, `"parentSession":"parent"`, `"parentSession":"child"`, 1),
+		"outside workspace":  strings.Replace(deepSeekHistoryFixture, `"cwd":"/project/p"`, `"cwd":"/other"`, 1),
+		"missing event":      strings.Replace(deepSeekHistoryFixture, `"seq":0`, `"seq":1`, 1),
+		"changed attachment": strings.Replace(deepSeekHistoryFixture, `"data":"YWJj"`, `"data":"YWJk"`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := describeNativeHistory([]byte(raw), runtime, snapshot, selection, nil); !errors.Is(err, errNativeHistory) {
+				t.Fatalf("invalid DeepSeek Harness capture accepted: %v", err)
+			}
+		})
+	}
+}
+
+func TestNativeHistoryRequiresPublishedWorkspace(t *testing.T) {
+	dir, err := os.MkdirTemp("", "nh-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "h.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Skipf("Unix socket unavailable: %v", err)
+	}
+	target := historyTarget{socket: socket, root: "/isolated", native: true}
+	description, err := describeNativeHistory([]byte(nativeHistoryFixture), "opencode", openCodeHistorySQLFixture(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Trial-Workspace-Root") != target.root {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch r.URL.Path {
+		case "/healthz":
+			_ = json.NewEncoder(w).Encode(map[string]bool{"ready": true})
+		case "/preflight/1/7", "/restore/1/7", "/verify/1/7":
+			_ = json.NewEncoder(w).Encode(description.historyReceipt)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := target.ready(ctx); !errors.Is(err, errNativeHistory) {
+		t.Fatalf("staging-only adapter passed target readiness: %v", err)
+	}
+	if err := target.run(ctx, "preflight", description.historyManifest, []byte(nativeHistoryFixture)); err != nil {
+		t.Fatalf("preflight should not publish: %v", err)
+	}
+	for _, mode := range []string{"restore", "verify"} {
+		if err := target.run(ctx, mode, description.historyManifest, []byte(nativeHistoryFixture)); !errors.Is(err, errNativeHistory) {
+			t.Fatalf("%s accepted a receipt from an unpublished workspace: %v", mode, err)
+		}
+	}
+}
+
 func TestTrialHermesHistoryRejectsWrongOwner(t *testing.T) {
 	payload := strings.Replace(historyFixture, `"user_id":1`, `"user_id":42`, 1)
-	if _, err := describeHistory([]byte(payload), historySQLFixture()); !errors.Is(err, errHistory) {
+	if _, err := describeHistory([]byte(payload), historySQLFixture(), nil); !errors.Is(err, errHistory) {
 		t.Fatalf("history from a different owner accepted: %v", err)
 	}
 }
@@ -169,7 +415,7 @@ func TestTrialHermesAdapterUsesPrivateSocketAndChecksReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	history, err := describeHistory([]byte(historyFixture), historySQLFixture())
+	history, err := describeHistory([]byte(historyFixture), historySQLFixture(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,6 +496,18 @@ func historySQLFixture() domain.Snapshot {
 			table.Rows = []domain.Row{row}
 		}
 		snapshot.Tables = append(snapshot.Tables, table)
+	}
+	return snapshot
+}
+
+func proHistorySQLFixture(runtime string) domain.Snapshot {
+	snapshot := nativeHistorySQLFixture(runtime)
+	for _, table := range snapshot.Tables {
+		if table.Name == "instances" {
+			table.Rows[0]["instance_mode"] = domain.Text("pro")
+			table.Rows[0]["runtime_type"] = domain.Text("desktop")
+			table.Rows[0]["mount_path"] = domain.Text("/config")
+		}
 	}
 	return snapshot
 }

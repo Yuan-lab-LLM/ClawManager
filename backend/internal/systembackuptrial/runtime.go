@@ -2,6 +2,8 @@ package systembackuptrial
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -49,7 +51,14 @@ func (s *Service) InitializeRuntime(ctx context.Context, cfg *config.Config, bac
 			return nil, domain.ErrIsolation
 		}
 	}
-	placement, err := prepareRuntimePlacement(cfg, s.value("RESTORE_NAMESPACE"), s.value("RESTORE_STORAGE_CLASS"))
+	namespace := s.value("RESTORE_NAMESPACE")
+	profile, profileErr := s.environmentProfile()
+	if profileErr == nil && profile.Side == "target" {
+		if pro := profile.Source.proWorkspace(); pro != nil {
+			namespace = proNamespacePrefix(namespace, pro.UserID)
+		}
+	}
+	placement, err := prepareRuntimePlacement(cfg, namespace, s.value("RESTORE_STORAGE_CLASS"))
 	if err != nil {
 		return nil, err
 	}
@@ -71,16 +80,22 @@ func (s *Service) InitializeRuntime(ctx context.Context, cfg *config.Config, bac
 	if err != nil {
 		return nil, errReadback
 	}
+	if expected := s.value(runtimeActivationDigest); expected != "" && a.Receipt.SHA256 != expected {
+		return nil, errArtifactChanged
+	}
 	bundle, err := store.snapshot(ctx, backupID, a, key)
 	if err != nil {
 		return nil, err
 	}
-	defer clear(bundle.hermes)
-	defer clear(bundle.workspace)
+	defer bundle.clearContent()
 	snapshot, m := bundle.snapshot, bundle.manifest
 	uuid := s.value("RESTORE_UUID")
 	if uuid == "" || uuid == m.SourceUUID {
 		return nil, domain.ErrIsolation
+	}
+	placement.ProPVC, err = s.proRestorePVC(m)
+	if err != nil {
+		return nil, err
 	}
 	reader, readDatabase, err := s.database("RESTORE_READ")
 	if err != nil {
@@ -105,8 +120,24 @@ func (s *Service) InitializeRuntime(ctx context.Context, cfg *config.Config, bac
 		return nil, errRuntimeAdmission
 	}
 	defer root.Close()
+	items, err := s.instanceRestoreTargets(ctx, bundle, workspace)
+	if err != nil {
+		return nil, err
+	}
+	defer items.close()
+	placement.ProPVCs = items.claims()
+	instanceNamespace := namespace
+	if len(placement.ProPVCs) != 0 {
+		instanceNamespace = proNamespacePrefix(namespace, int(placement.ProPVCs[0].UserID))
+		if instanceNamespace == "" {
+			return nil, domain.ErrIsolation
+		}
+	}
 	if m.Hermes != nil && s.value("HERMES_HISTORY_TARGET_ROOT") != workspace {
 		return nil, errHistory
+	}
+	if m.NativeHistory != nil && s.value("NATIVE_HISTORY_TARGET_ROOT") != workspace {
+		return nil, errNativeHistory
 	}
 	if m.Workspace != nil && s.value("WORKSPACE_FILES_TARGET_ROOT") != workspace {
 		return nil, errWorkspaceFiles
@@ -131,30 +162,66 @@ func (s *Service) InitializeRuntime(ctx context.Context, cfg *config.Config, bac
 	pool.SetMaxIdleConns(cfg.Database.MaxIdleConns)
 	pool.SetConnMaxLifetime(cfg.Database.ConnMaxLifetime)
 	pool.SetConnMaxIdleTime(cfg.Database.ConnMaxIdleTime)
-	proof := runtimeAdmissionProof(key, backupID, a.Receipt.SHA256, runtimeDatabase, uuid, placement.Namespace, placement.StorageClass, workspace)
+	proofRoot := workspace
+	if len(items) != 0 {
+		proofRoot += instanceProofClaims(placement.ProPVCs)
+	}
+	proofVolume := root
+	if placement.ProPVC != nil {
+		if s.value("WORKSPACE_FILES_TARGET_ROOT") != workspace {
+			return nil, errWorkspaceFiles
+		}
+		proofVolume, err = openWorkspaceDirectory(root, m.proWorkspace().workspaceHome())
+		if err != nil {
+			return nil, errWorkspaceFiles
+		}
+		defer proofVolume.Close()
+		proofRoot += "\x00" + placement.ProPVC.Claim
+	}
+	proof := runtimeAdmissionProof(key, backupID, a.Receipt.SHA256, runtimeDatabase, uuid, placement.Namespace, placement.StorageClass, proofRoot)
 	session, err := db.InitializeVerifiedTrialRuntime(ctx, pool, runtimeDatabase, uuid, func() error {
-		return admitTrialRuntime(ctx, reader, pool, root, proof, func() error {
+		return admitTrialRuntime(ctx, reader, pool, proofVolume, proof, func() error {
 			if err := domain.VerifyRestoredTrial(ctx, reader, target, snapshot, placement); err != nil {
 				return err
 			}
-			if m.Hermes != nil {
-				history, err := s.historyTarget()
+			if runtime, section := m.historySection(); section != nil {
+				history, err := s.artifactHistoryTarget(m)
 				if err != nil {
 					return err
 				}
-				if err := history.run(ctx, "verify", *m.Hermes, bundle.hermes); err != nil {
+				if err := history.run(ctx, "verify", *section, bundle.history); err != nil {
+					if runtime != "hermes" {
+						return errNativeHistory
+					}
 					return err
 				}
 			}
 			if m.Workspace != nil {
 				return verifyWorkspaceFiles(ctx, root, *m.Workspace, bundle.workspace)
 			}
-			return nil
+			return items.apply(ctx, "verify")
 		})
 	})
 	if err != nil {
 		return nil, err
 	}
+	if cfg.Runtime.ContainerSlots == 0 && len(items) != 0 {
+		ownerProof := runtimeAdmissionProof(key, backupID, a.Receipt.SHA256, runtimeDatabase, uuid, placement.Namespace, placement.StorageClass, proofRoot+"\x00runtime-owners")
+		if err := adoptTrialRuntimeOwners(ctx, reader, root, items, ownerProof); err != nil {
+			return nil, err
+		}
+	}
+	// The mixed archive is verified in the full target namespace, where Lite
+	// pools also run. Per-user Pro workloads resolve from its namespace prefix.
+	cfg.Kubernetes.Common.Namespace = instanceNamespace
+	s.runtimeResult = s.describeRuntimeResult(bundle, items)
+	// Expose a separate, non-secret identifier for browser-side verification
+	// records. A new activation of the same package gets its own identifier.
+	resultHash := sha256.New()
+	resultHash.Write([]byte("clawmanager.trial-result.v1\x00"))
+	resultHash.Write(proof)
+	resultHash.Write([]byte(s.env(runtimeActivationHash)))
+	s.runtimeResultID = hex.EncodeToString(resultHash.Sum(nil))
 	adopted = true
 	return session, nil
 }

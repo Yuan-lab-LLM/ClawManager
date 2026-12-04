@@ -13,7 +13,7 @@ Optional BACKUP_TRIAL_REPLAY_ID restores an existing artifact without creating a
 Optional BACKUP_TRIAL_CAPTURE_ONLY=1 creates an artifact without restoring it.
 Optional BACKUP_TRIAL_PREPARE_PROFILE pins the approved environment.json for a capture-only or replay run.
 Optional BACKUP_TRIAL_SOURCE_RECEIPT verifies the source evidence before submitting a replay.
-Optional BACKUP_TRIAL_SELECTION_FILE selects accounts, instances, and optional Hermes sessions and a workspace directory in a source run. Its JSON contains selection and expected_counts and requires BACKUP_TRIAL_PREPARE_PROFILE.
+Optional BACKUP_TRIAL_SELECTION_FILE selects accounts, instances, and optional Runtime sessions and a workspace directory in a source run. Its JSON contains selection and expected_counts and requires BACKUP_TRIAL_PREPARE_PROFILE.
 Optional BACKUP_TRIAL_DELIVERY_FILE saves or imports an absolute .tar path. Set BACKUP_TRIAL_PREPARE_PROFILE on both sides and BACKUP_TRIAL_SOURCE_RECEIPT on replay.
 Optional BACKUP_TRIAL_HERMES_HISTORY=required verifies the Hermes history receipt.
 Optional BACKUP_TRIAL_WORKSPACE_FILES=required verifies the workspace file receipt.
@@ -56,7 +56,7 @@ function confirmCounts(counts) {
 }
 
 function confirmBackup(expected, actual) {
-  for (const field of ['counts', 'hermes_history', 'workspace_files']) {
+  for (const field of ['counts', 'hermes_history', 'native_history', 'workspace_files']) {
     requireThat(isDeepStrictEqual(expected[field], actual[field]));
   }
   if (expected.ciphertext_sha256 !== undefined) requireThat(actual.ciphertext_sha256 === expected.ciphertext_sha256);
@@ -208,6 +208,14 @@ async function execute(page, control, path, origin, timeout, result, required) {
       Number.isSafeInteger(history.messages) && history.messages >= 0 && /^[0-9a-f]{64}$/.test(history.transcript_sha256));
     result.hermes_history = { sessions: history.sessions, messages: history.messages, transcript_sha256: history.transcript_sha256 };
   }
+  if (required.native || task.native_history) {
+    const history = task.native_history;
+    requireThat(['opencode', 'openclaw', 'deepseek-harness'].includes(history?.runtime) &&
+      (!required.native || history.runtime === required.native) && Number.isSafeInteger(history.sessions) && history.sessions > 0 &&
+      Number.isSafeInteger(history.messages) && history.messages >= 0 && digestPattern.test(history.transcript_sha256));
+    result.native_history = { runtime: history.runtime, sessions: history.sessions, messages: history.messages,
+      transcript_sha256: history.transcript_sha256 };
+  }
   if (required.files || task.workspace_files) {
     const files = task.workspace_files;
     requireThat(Number.isSafeInteger(files?.entries) && files.entries > 0 &&
@@ -248,6 +256,7 @@ try {
     validateSelection(chosen, expectedProfile);
     confirmCounts(chosen.expected_counts);
     required.history ||= !!chosen.selection.hermes_sessions;
+    required.native = chosen.selection.native_sessions?.runtime;
     required.files ||= !!chosen.selection.workspace_directory;
   }
   if (delivery && captureOnly) {
@@ -263,6 +272,7 @@ try {
     requireThat(sourceReceipt.outcome === 'verified' && sourceReceipt.restore === null &&
       expectedBackup?.backup_id === replay && expectedBackup?.task_id === replay && expectedBackup?.readback_verified === true);
     confirmCounts(expectedBackup.counts);
+    required.native = expectedBackup.native_history?.runtime;
     if (expectedProfile && sourceReceipt.preparation) {
       const sourcePreparation = sourceReceipt.preparation;
       requireThat(sourcePreparation.side === 'source' && sourcePreparation.state === 'prepared' &&
@@ -368,7 +378,7 @@ try {
       });
     }
     await execute(page,
-      panel.getByRole('button', { name: /^(恢复到隔离环境|Restore to isolated target)$/ }),
+      panel.getByRole('button', { name: /^(恢复到隔离环境|Restore to isolated target|恢复并启用隔离运行|Restore and enable isolated runtime)$/ }),
       trialPath + '/backups/' + id + '/restore', origin.origin, timeout, receipt.restore, required);
     requireThat(receipt.restore.backup_id === id && receipt.restore.task_id !== id);
     if (reference) confirmBackup(reference, receipt.restore);

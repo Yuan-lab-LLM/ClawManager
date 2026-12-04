@@ -7,18 +7,23 @@ import (
 	"os"
 	"time"
 
+	domain "clawreef/internal/systembackuptrial/records"
+
 	"github.com/gin-gonic/gin"
 )
 
 type restorePreflight struct {
-	BackupID         string                `json:"backup_id"`
-	Readback         bool                  `json:"readback_verified"`
-	CiphertextSHA256 string                `json:"ciphertext_sha256,omitempty"`
-	Missing          string                `json:"missing,omitempty"`
-	Counts           map[string]int        `json:"counts,omitempty"`
-	Hermes           *historyReceipt       `json:"hermes_history,omitempty"`
-	Files            *workspaceFileReceipt `json:"workspace_files,omitempty"`
-	WorkspaceDir     *workspaceSelection   `json:"workspace_directory,omitempty"`
+	BackupID         string                   `json:"backup_id"`
+	Readback         bool                     `json:"readback_verified"`
+	CiphertextSHA256 string                   `json:"ciphertext_sha256,omitempty"`
+	Missing          string                   `json:"missing,omitempty"`
+	Counts           map[string]int           `json:"counts,omitempty"`
+	Hermes           *historyReceipt          `json:"hermes_history,omitempty"`
+	NativeHistory    *nativeHistoryReceipt    `json:"native_history,omitempty"`
+	Files            *workspaceFileReceipt    `json:"workspace_files,omitempty"`
+	WorkspaceDir     *workspaceSelection      `json:"workspace_directory,omitempty"`
+	InstanceContents []instanceContentReceipt `json:"instance_contents,omitempty"`
+	InstanceStarts   []restoreInstanceStart   `json:"instance_starts,omitempty"`
 }
 
 func (s *Service) handleRestorePreflight(c *gin.Context) {
@@ -72,6 +77,7 @@ func (s *Service) readRestoreArtifact(ctx context.Context, id string) (restoredA
 type restoreContentTargets struct {
 	history   historyTarget
 	workspace *os.Root
+	proPVC    *domain.TrialInstancePVC
 }
 
 func (t restoreContentTargets) close() {
@@ -81,17 +87,36 @@ func (t restoreContentTargets) close() {
 }
 
 func (s *Service) restoreContentTargets(ctx context.Context, bundle restoredArtifact) (restoreContentTargets, error) {
+	return s.restoreTargets(ctx, bundle, true)
+}
+
+func (s *Service) restoreTargets(ctx context.Context, bundle restoredArtifact, preflight bool) (restoreContentTargets, error) {
 	var target restoreContentTargets
 	m := bundle.manifest
-	if m.Hermes != nil {
-		worker, err := s.historyTarget()
+	var err error
+	target.proPVC, err = s.proRestorePVC(m)
+	if err != nil {
+		return target, err
+	}
+	if _, section := m.historySection(); section != nil && preflight {
+		worker, err := s.artifactHistoryTarget(m)
 		if err != nil {
+			if m.NativeHistory != nil {
+				return target, errNativeHistory
+			}
 			return target, err
 		}
-		probe, cancel := context.WithTimeout(ctx, 10*time.Second)
+		timeout := 10 * time.Second
+		if m.NativeHistory != nil {
+			timeout = 20 * time.Second
+		}
+		probe, cancel := context.WithTimeout(ctx, timeout)
 		err = worker.ready(probe)
 		cancel()
 		if err != nil {
+			if m.NativeHistory != nil {
+				return target, errNativeHistory
+			}
 			return target, err
 		}
 		target.history = worker
@@ -101,17 +126,19 @@ func (s *Service) restoreContentTargets(ctx context.Context, bundle restoredArti
 		if err != nil {
 			return target, err
 		}
-		if err := checkWorkspaceDestination(ctx, mount, *m.Workspace, bundle.workspace); err != nil {
-			mount.Close()
-			return target, err
+		if preflight {
+			if err := checkWorkspaceDestination(ctx, mount, *m.Workspace, bundle.workspace); err != nil {
+				mount.Close()
+				return target, err
+			}
 		}
 		target.workspace = mount
 	}
 	return target, nil
 }
 
-func (s *Service) checkRestoreArtifact(ctx context.Context, id string) restorePreflight {
-	result := restorePreflight{BackupID: id}
+func (s *Service) checkRestoreArtifact(ctx context.Context, id string) (result restorePreflight) {
+	result.BackupID = id
 	uuid := s.value("RESTORE_UUID")
 	if s.value("RESTORE_ISOLATED") != "true" || uuid == "" {
 		result.Missing = "restore_isolation"
@@ -129,8 +156,7 @@ func (s *Service) checkRestoreArtifact(ctx context.Context, id string) restorePr
 		}
 		return result
 	}
-	defer clear(bundle.hermes)
-	defer clear(bundle.workspace)
+	defer bundle.clearContent()
 	m := bundle.manifest
 	if uuid == m.SourceUUID {
 		result.Missing = "restore_isolation"
@@ -141,19 +167,35 @@ func (s *Service) checkRestoreArtifact(ctx context.Context, id string) restorePr
 	if m.Hermes != nil {
 		result.Hermes = &m.Hermes.historyReceipt
 	}
+	if m.NativeHistory != nil {
+		result.NativeHistory = m.NativeHistory.receipt()
+	}
 	if m.Workspace != nil {
 		result.Files = &m.Workspace.workspaceFileReceipt
 		result.WorkspaceDir = &m.Workspace.workspaceSelection
 	}
+	result.InstanceContents = m.contentReceipts()
+	// A missing target mount may fail content preflight. Keep the registered
+	// startup diagnostics visible so the administrator can identify that claim.
+	defer func() { result.InstanceStarts = s.checkInstanceStarts(ctx, bundle) }()
+	items, err := s.instanceRestoreTargets(ctx, bundle, "")
+	if err != nil {
+		result.Missing = category(err)
+		return result
+	}
+	defer items.close()
 	target, err := s.restoreContentTargets(ctx, bundle)
 	if err != nil {
 		result.Missing = category(err)
 		return result
 	}
 	defer target.close()
-	if m.Hermes != nil {
-		if err := target.history.run(ctx, "preflight", *m.Hermes, bundle.hermes); err != nil {
+	if runtime, section := m.historySection(); section != nil {
+		if err := target.history.run(ctx, "preflight", *section, bundle.history); err != nil {
 			result.Missing = "hermes_history"
+			if runtime != "hermes" {
+				result.Missing = "native_history"
+			}
 		}
 	}
 	return result

@@ -32,6 +32,28 @@ type historySessionSelection struct {
 	SessionIDs []string `json:"session_ids"`
 }
 
+type nativeHistorySourceBinding struct {
+	Runtime string `json:"runtime"`
+	historySourceBinding
+}
+
+type nativeHistorySelection struct {
+	Runtime string `json:"runtime"`
+	historySessionSelection
+}
+
+func (s nativeHistorySelection) valid() bool {
+	if !supportedNativeHistory(s.Runtime) || !s.historySessionSelection.valid() {
+		return false
+	}
+	for _, id := range s.SessionIDs {
+		if !validNativeHistorySelector(s.Runtime, id) {
+			return false
+		}
+	}
+	return true
+}
+
 func validHistorySessionID(id string) bool {
 	return len(id) > 0 && len(id) <= 256 && utf8.ValidString(id) && strings.TrimSpace(id) == id &&
 		!strings.ContainsFunc(id, func(r rune) bool { return r < 32 || r == 127 })
@@ -68,18 +90,37 @@ type historySource struct {
 }
 
 func (s *Service) historySourceConfig() (historySource, error) {
-	user, userErr := strconv.Atoi(s.value("HERMES_HISTORY_SOURCE_USER_ID"))
-	instance, instanceErr := strconv.Atoi(s.value("HERMES_HISTORY_SOURCE_INSTANCE_ID"))
-	socket, root := s.value("HERMES_HISTORY_SOURCE_SOCKET"), s.value("HERMES_HISTORY_SOURCE_ROOT")
+	return s.historySourceFor("hermes")
+}
+
+func (s *Service) historySourceFor(runtime string) (historySource, error) {
+	if runtime != "hermes" && !supportedNativeHistory(runtime) {
+		return historySource{}, errNativeHistory
+	}
+	prefix, failure := "HERMES_HISTORY_SOURCE_", errHistory
+	if runtime != "hermes" {
+		prefix, failure = "NATIVE_HISTORY_SOURCE_", errNativeHistory
+	}
+	user, userErr := strconv.Atoi(s.value(prefix + "USER_ID"))
+	instance, instanceErr := strconv.Atoi(s.value(prefix + "INSTANCE_ID"))
+	socket, root := s.value(prefix+"SOCKET"), s.value(prefix+"ROOT")
 	if userErr != nil || instanceErr != nil || user <= 0 || instance <= 0 ||
 		!filepath.IsAbs(socket) || filepath.Clean(socket) != socket ||
 		!filepath.IsAbs(root) || filepath.Clean(root) != root || filepath.Dir(root) == root {
-		return historySource{}, errHistory
+		return historySource{}, failure
 	}
 	profile, err := s.environmentProfile()
 	binding := historySourceBinding{UserID: user, InstanceID: instance}
-	if err != nil || profile.Side != "source" || profile.Source.HermesHistory == nil || profile.Source.HermesHistory.historySourceBinding != binding {
-		return historySource{}, errHistory
+	if err != nil || profile.Side != "source" {
+		return historySource{}, failure
+	}
+	if runtime == "hermes" {
+		if profile.Source.HermesHistory == nil || profile.Source.HermesHistory.historySourceBinding != binding {
+			return historySource{}, failure
+		}
+	} else if profile.Source.NativeHistory == nil || profile.Source.NativeHistory.Runtime != runtime ||
+		profile.Source.NativeHistory.historySourceBinding != binding || profile.Source.NativeHistory.SourceProjectRoot != root {
+		return historySource{}, failure
 	}
 	return historySource{socket: socket, root: root, binding: binding}, nil
 }
@@ -142,10 +183,28 @@ func (s historySource) inventory(ctx context.Context, after string) (historyInve
 }
 
 func (s *Service) handleBackupHistory(c *gin.Context) {
+	s.handleHistoryInventory(c, "hermes")
+}
+
+func (s *Service) handleBackupNativeHistory(c *gin.Context) {
+	runtime := c.Param("runtime")
+	if !supportedNativeHistory(runtime) {
+		c.JSON(http.StatusBadRequest, gin.H{"code": "invalid_backup_scope"})
+		return
+	}
+	s.handleHistoryInventory(c, runtime)
+}
+
+func (s *Service) handleHistoryInventory(c *gin.Context, runtime string) {
 	c.Header("Cache-Control", "no-store")
 	values, err := url.ParseQuery(c.Request.URL.RawQuery)
 	after := values["after"]
-	if err != nil || len(after) > 1 || (len(values) != 0 && (len(values) != 1 || len(after) != 1 || !validHistorySessionID(after[0]))) {
+	if err != nil || len(after) > 1 || len(values["instance_id"]) > 1 || len(values) != len(values["instance_id"])+len(after) ||
+		(len(after) == 1 && !validHistorySessionID(after[0])) {
+		c.JSON(http.StatusBadRequest, gin.H{"code": "invalid_backup_scope"})
+		return
+	}
+	if runtime != "hermes" && len(after) == 1 && !validNativeHistorySelector(runtime, after[0]) {
 		c.JSON(http.StatusBadRequest, gin.H{"code": "invalid_backup_scope"})
 		return
 	}
@@ -156,9 +215,18 @@ func (s *Service) handleBackupHistory(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"code": "trial_environment_source"})
 		return
 	}
-	collector, err := s.historySourceConfig()
+	code := "hermes_history"
+	if runtime != "hermes" {
+		code = "native_history"
+	}
+	scoped, profile, err := s.inventoryService(*environment.Profile, values)
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"code": "hermes_history"})
+		c.JSON(http.StatusBadRequest, gin.H{"code": "invalid_backup_scope"})
+		return
+	}
+	collector, err := scoped.historySourceFor(runtime)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"code": code})
 		return
 	}
 	source, database, err := s.database("SOURCE")
@@ -167,14 +235,26 @@ func (s *Service) handleBackupHistory(c *gin.Context) {
 		return
 	}
 	defer source.Close()
-	choice := domain.TrialInstanceChoice{ID: int64(collector.binding.InstanceID), UserID: int64(collector.binding.UserID)}
-	if err := domain.CheckTrialLiteOwner(ctx, source, database, s.value("SOURCE_UUID"), choice, "hermes"); err != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"code": "hermes_history"})
+	if err := scoped.checkContentOwner(ctx, source, database, &profile, collector.binding, runtime); err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"code": code})
 		return
 	}
 	inventory, err := collector.inventory(ctx, values.Get("after"))
 	if err != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"code": "hermes_history"})
+		c.JSON(http.StatusServiceUnavailable, gin.H{"code": code})
+		return
+	}
+	if runtime != "hermes" {
+		for _, session := range inventory.Sessions {
+			if !validNativeHistorySelector(runtime, session.ID) {
+				c.JSON(http.StatusServiceUnavailable, gin.H{"code": code})
+				return
+			}
+		}
+		c.JSON(http.StatusOK, struct {
+			nativeHistorySourceBinding
+			historyInventory
+		}{nativeHistorySourceBinding{Runtime: runtime, historySourceBinding: collector.binding}, inventory})
 		return
 	}
 	c.JSON(http.StatusOK, struct {
@@ -183,12 +263,36 @@ func (s *Service) handleBackupHistory(c *gin.Context) {
 	}{collector.binding, inventory})
 }
 
-func (s *Service) selectedHistory(ctx context.Context, selection *backupSelection, snapshot domain.Snapshot) ([]byte, error) {
+func (s *Service) captureNativeHistory(ctx context.Context, requested nativeHistorySelection, snapshot domain.Snapshot, pro *nativeHistorySourceBinding) ([]byte, *nativeHistoryManifest, error) {
+	collector, err := s.historySourceFor(requested.Runtime)
+	if err != nil || collector.binding != requested.historySourceBinding ||
+		!nativeHistoryOwner(snapshot, requested.UserID, requested.InstanceID, requested.Runtime, pro) {
+		return nil, nil, domain.ErrTrialScope
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	body, err := json.Marshal(requested.SessionIDs)
+	if err != nil {
+		return nil, nil, errNativeHistory
+	}
+	raw, err := collector.request(ctx, http.MethodPost, "capture", "", body, maxHermesHistory)
+	if err != nil {
+		return nil, nil, errNativeHistory
+	}
+	description, err := describeNativeHistory(raw, requested.Runtime, snapshot, &requested.historySessionSelection, pro)
+	if err != nil || description.SourceRoot != collector.root {
+		clear(raw)
+		return nil, nil, errNativeHistory
+	}
+	return raw, &description, nil
+}
+
+func (s *Service) selectedHistory(ctx context.Context, selection *backupSelection, snapshot domain.Snapshot, pro *historySourceBinding) ([]byte, error) {
 	if selection != nil && selection.HistorySessions != nil {
 		requested := selection.HistorySessions
 		collector, err := s.historySourceConfig()
 		if err != nil || collector.binding != requested.historySourceBinding ||
-			!historyBelongsToInstance(snapshot, requested.UserID, requested.InstanceID) {
+			!hermesHistoryOwner(snapshot, requested.UserID, requested.InstanceID, pro) {
 			return nil, domain.ErrTrialScope
 		}
 		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)

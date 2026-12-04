@@ -73,18 +73,29 @@ func main() {
 
 	// Initialize database
 	trialRuntimeBackupID := strings.TrimSpace(os.Getenv("SYSTEM_BACKUP_TRIAL_RUNTIME_BACKUP_ID"))
+	trial := systembackuptrial.New(os.Getenv)
 	var database = db.Session
 	if trialRuntimeBackupID == "" {
 		database, err = db.Initialize(cfg.Database)
 	} else {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-		database, err = systembackuptrial.New(os.Getenv).InitializeRuntime(ctx, cfg, trialRuntimeBackupID)
+		database, err = trial.InitializeRuntime(ctx, cfg, trialRuntimeBackupID)
 		cancel()
 	}
 	if err != nil {
 		log.Fatalf("Failed to initialize database: %v", err)
 	}
 	defer db.Close()
+	if trialRuntimeBackupID != "" {
+		secret := systembackuptrial.ActivatedRuntimeJWTSecret(cfg.JWT.Secret, trialRuntimeBackupID,
+			os.Getenv("SYSTEM_BACKUP_TRIAL_RUNTIME_ACTIVATION_SHA256"))
+		if secret != cfg.JWT.Secret {
+			cfg.JWT.Secret = secret
+			if err := os.Setenv("JWT_SECRET", secret); err != nil {
+				log.Fatal("failed to isolate trial runtime authentication")
+			}
+		}
+	}
 
 	// Initialize Kubernetes client
 	log.Printf("K8s StorageClass config: %s", cfg.GetStorageClass())
@@ -1360,9 +1371,12 @@ func main() {
 		}
 
 		if trialRuntimeBackupID == "" {
-			systembackuptrial.New(os.Getenv).Register(api, userRepo)
+			trial.Register(api, userRepo)
 		} else {
+			trial.RegisterRuntimeResult(api, userRepo, trialRuntimeBackupID)
 			systembackuptrial.RegisterRuntimeIdentity(api, userRepo, trialRuntimeBackupID, cfg.Runtime.Namespace)
+			systembackuptrial.RegisterRuntimeActivationProof(api, trialRuntimeBackupID,
+				os.Getenv("SYSTEM_BACKUP_TRIAL_RESTORE_NAMESPACE"), os.Getenv("SYSTEM_BACKUP_TRIAL_RUNTIME_ACTIVATION_SHA256"))
 		}
 
 		northboundSettings := api.Group("/admin/northbound")

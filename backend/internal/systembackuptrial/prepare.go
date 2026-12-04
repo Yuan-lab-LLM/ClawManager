@@ -60,6 +60,12 @@ func (s *Service) prepareEnvironment(ctx context.Context, p trialEnvironment, re
 		(local.WorkspaceClaim != "" && (local.WorkspaceClaim == local.ArtifactClaim || !boundTrialClaim(ctx, claims, local.WorkspaceClaim, local.WorkspaceStorageClass))) {
 		return errors.New("trial preparation PVC binding mismatch")
 	}
+	for _, entry := range p.Contents {
+		view := p.forInstance(entry).local()
+		if !boundTrialClaim(ctx, claims, view.WorkspaceClaim, view.WorkspaceStorageClass) {
+			return errors.New("trial preparation instance workspace binding mismatch")
+		}
+	}
 	key, err := ensureTrialKey(ctx, p, resources)
 	if err != nil {
 		return err

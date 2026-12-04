@@ -98,10 +98,31 @@ func (s TrialScope) predicates() map[string]capturePredicate {
 // CaptureSelectedTrial reads only selected accounts, instance owners and their
 // required startup rows inside the same repeatable-read source transaction.
 func CaptureSelectedTrial(ctx context.Context, db *sql.DB, limits Limits, database, uuid string, selection TrialScope) (Snapshot, error) {
+	return captureSelectedTrial(ctx, db, limits, database, uuid, selection, nil)
+}
+
+// CaptureProTrial checks the original claim in the same transaction that
+// captures the SQL projection. Claim names are not exported in that projection.
+func CaptureProTrial(ctx context.Context, db *sql.DB, limits Limits, database, uuid string, selection *TrialScope, pvc TrialInstancePVC) (Snapshot, error) {
+	return CaptureTrialWithProClaims(ctx, db, limits, database, uuid, selection, []TrialInstancePVC{pvc})
+}
+
+func CaptureTrialWithProClaims(ctx context.Context, db *sql.DB, limits Limits, database, uuid string, selection *TrialScope, claims []TrialInstancePVC) (Snapshot, error) {
+	if selection != nil {
+		return captureSelectedTrial(ctx, db, limits, database, uuid, *selection, claims)
+	}
+	snapshot, err := captureTrial(ctx, db, limits, database, uuid, trialPredicates, claims)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	return snapshot, ValidateTrial(snapshot)
+}
+
+func captureSelectedTrial(ctx context.Context, db *sql.DB, limits Limits, database, uuid string, selection TrialScope, claims []TrialInstancePVC) (Snapshot, error) {
 	if !selection.Valid() {
 		return Snapshot{}, ErrTrialScope
 	}
-	snapshot, err := captureTrial(ctx, db, limits, database, uuid, selection.predicates())
+	snapshot, err := captureTrial(ctx, db, limits, database, uuid, selection.predicates(), claims)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -204,6 +225,70 @@ func CheckTrialLiteOwner(ctx context.Context, db *sql.DB, database, uuid string,
 		return ErrTrialScope
 	}
 	return nil
+}
+
+func CheckTrialProOwner(ctx context.Context, db *sql.DB, database, uuid string, pvc TrialInstancePVC) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return ErrDatabase
+	}
+	defer conn.Close()
+	if err := trialSourceSession(ctx, conn, database, uuid); err != nil {
+		return err
+	}
+	return checkTrialProClaim(ctx, conn, pvc)
+}
+
+func checkTrialProClaim(ctx context.Context, q queryer, pvc TrialInstancePVC) error {
+	if !supportedTrialProRuntime(pvc.Runtime) || pvc.Claim == "" || pvc.ID <= 0 || pvc.UserID <= 0 {
+		return ErrTrialScope
+	}
+	rows, err := q.QueryContext(ctx, `SELECT EXISTS(SELECT 1 FROM instances WHERE id = ? AND user_id = ?
+		AND BINARY type = ? AND instance_mode = 'pro' AND runtime_type = 'desktop'
+		AND BINARY mount_path = '/config' AND BINARY pvc_name = ?)`, pvc.ID, pvc.UserID, pvc.Runtime, pvc.Claim)
+	if err != nil {
+		return ErrDatabase
+	}
+	defer rows.Close()
+	var matches bool
+	if !rows.Next() || rows.Scan(&matches) != nil || rows.Err() != nil {
+		return ErrDatabase
+	}
+	if !matches {
+		return ErrTrialScope
+	}
+	return nil
+}
+
+func supportedTrialProRuntime(runtime string) bool {
+	switch runtime {
+	case "hermes", "opencode", "openclaw", "deepseek-harness":
+		return true
+	}
+	return false
+}
+
+func HasTrialProInstance(snapshot Snapshot, choice TrialInstanceChoice, runtime string) bool {
+	if choice.ID <= 0 || choice.UserID <= 0 || !supportedTrialProRuntime(runtime) {
+		return false
+	}
+	for _, table := range snapshot.Tables {
+		if table.Name == "instances" {
+			for _, row := range table.Rows {
+				if matchesTrialProInstance(row, choice, runtime) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func matchesTrialProInstance(row Row, choice TrialInstanceChoice, runtime string) bool {
+	return row["id"].String() == strconv.FormatInt(choice.ID, 10) &&
+		row["user_id"].String() == strconv.FormatInt(choice.UserID, 10) &&
+		row["type"].String() == runtime && row["instance_mode"].String() == "pro" &&
+		row["runtime_type"].String() == "desktop" && row["mount_path"].String() == "/config"
 }
 
 func ListTrialOptions(ctx context.Context, db *sql.DB, database, uuid string, afterUser, afterInstance int64) (TrialOptions, error) {

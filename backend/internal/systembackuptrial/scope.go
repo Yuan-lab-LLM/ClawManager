@@ -20,18 +20,21 @@ import (
 type backupSelection struct {
 	Mode string `json:"mode"`
 	domain.TrialScope
-	HistorySHA256   string                   `json:"hermes_history_sha256,omitempty"`
-	HistorySessions *historySessionSelection `json:"hermes_sessions,omitempty"`
-	WorkspaceSHA256 string                   `json:"workspace_selection_sha256,omitempty"`
-	WorkspaceDir    *workspaceSelection      `json:"workspace_directory,omitempty"`
+	HistorySHA256   string                     `json:"hermes_history_sha256,omitempty"`
+	HistorySessions *historySessionSelection   `json:"hermes_sessions,omitempty"`
+	NativeSessions  *nativeHistorySelection    `json:"native_sessions,omitempty"`
+	WorkspaceSHA256 string                     `json:"workspace_selection_sha256,omitempty"`
+	WorkspaceDir    *workspaceSelection        `json:"workspace_directory,omitempty"`
+	Contents        []instanceContentSelection `json:"instance_contents,omitempty"`
 }
 
 func (s backupSelection) valid() bool {
 	return (s.Mode == "all" && len(s.UserIDs)+len(s.Instances) == 0 || s.Mode == "selected" && s.TrialScope.Valid()) &&
 		(s.HistorySHA256 == "" || ciphertextDigest.MatchString(s.HistorySHA256)) &&
 		(s.HistorySessions == nil || s.HistorySHA256 == "" && s.HistorySessions.valid()) &&
+		(s.NativeSessions == nil || s.HistorySessions == nil && s.HistorySHA256 == "" && s.NativeSessions.valid()) &&
 		(s.WorkspaceSHA256 == "" || ciphertextDigest.MatchString(s.WorkspaceSHA256)) &&
-		(s.WorkspaceDir == nil || s.WorkspaceSHA256 == "" && s.WorkspaceDir.valid())
+		(s.WorkspaceDir == nil || s.WorkspaceSHA256 == "" && s.WorkspaceDir.valid()) && s.validInstanceContents()
 }
 
 func readBackupSelection(c *gin.Context) (*backupSelection, error) {
@@ -64,10 +67,12 @@ type preparedBackupContent struct {
 
 type backupScopeOptions struct {
 	domain.TrialOptions
-	Hermes          *preparedBackupContent `json:"hermes_history,omitempty"`
-	HermesSource    *historySourceBinding  `json:"hermes_source,omitempty"`
-	Workspace       *preparedBackupContent `json:"workspace_files,omitempty"`
-	WorkspaceSource *workspaceSource       `json:"workspace_source,omitempty"`
+	Hermes          *preparedBackupContent      `json:"hermes_history,omitempty"`
+	HermesSource    *historySourceBinding       `json:"hermes_source,omitempty"`
+	NativeSource    *nativeHistorySourceBinding `json:"native_source,omitempty"`
+	Workspace       *preparedBackupContent      `json:"workspace_files,omitempty"`
+	WorkspaceSource *workspaceSource            `json:"workspace_source,omitempty"`
+	Contents        []instanceContentOption     `json:"instance_contents,omitempty"`
 }
 
 func sourceMaterialSHA256(raw []byte) string {
@@ -155,9 +160,22 @@ func (s *Service) handleBackupOptions(c *gin.Context) {
 	}
 	result := backupScopeOptions{TrialOptions: options}
 	if afterUser == 0 && afterInstance == 0 {
+		for _, entry := range environment.Profile.Contents {
+			binding := entry.binding()
+			mode := "lite"
+			if environment.Profile.forInstance(entry).Source.proWorkspace() != nil {
+				mode = "pro"
+			}
+			result.Contents = append(result.Contents, instanceContentOption{binding, mode, entry.Workspace})
+		}
 		result.Hermes, result.Workspace = s.preparedHistoryOption(), s.preparedWorkspaceOption()
 		if configured, err := s.historySourceConfig(); err == nil {
 			result.HermesSource = &configured.binding
+		}
+		if native := environment.Profile.Source.NativeHistory; native != nil {
+			if configured, err := s.historySourceFor(native.Runtime); err == nil {
+				result.NativeSource = &nativeHistorySourceBinding{Runtime: native.Runtime, historySourceBinding: configured.binding}
+			}
 		}
 		if configured, _, err := s.workspaceSourceConfig(environment.Profile); err == nil {
 			result.WorkspaceSource = configured

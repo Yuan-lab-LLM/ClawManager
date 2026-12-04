@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import api from '../../../services/api';
 
 export type TrialWorkspaceSource = {
@@ -11,13 +11,15 @@ export type TrialWorkspaceSource = {
 type DirectoryPage = TrialWorkspaceSource & { relative_dir: string; directories: string[]; next?: string };
 const button = 'app-button-secondary max-md:min-h-11';
 
-export default function TrialWorkspacePicker({ source, selected, onChange, disabled, zh }: {
+export default function TrialWorkspacePicker({ source, selected, onChange, disabled, zh, byInstance = false }: {
   source: TrialWorkspaceSource;
   selected: string;
   onChange: (dir: string) => void;
   disabled: boolean;
   zh: boolean;
+  byInstance?: boolean;
 }) {
+  const headingId = useId();
   const [request, setRequest] = useState<{ dir: string; after?: string }>({ dir: source.relative_root });
   const [page, setPage] = useState<DirectoryPage>();
   const [loading, setLoading] = useState(true);
@@ -27,7 +29,7 @@ export default function TrialWorkspacePicker({ source, selected, onChange, disab
     const controller = new AbortController();
     api.get<DirectoryPage>('/admin/system-backup/trial/backup-workspaces', {
       signal: controller.signal,
-      params: request,
+      params: { ...request, ...(byInstance && { instance_id: source.instance_id }) },
     }).then(({ data }) => {
       if (controller.signal.aborted) return;
       if (data.user_id !== source.user_id || data.instance_id !== source.instance_id || data.runtime !== source.runtime ||
@@ -44,7 +46,7 @@ export default function TrialWorkspacePicker({ source, selected, onChange, disab
       if (!controller.signal.aborted) setLoading(false);
     });
     return () => controller.abort();
-  }, [request, source.instance_id, source.relative_root, source.runtime, source.user_id]);
+  }, [request, source.instance_id, source.relative_root, source.runtime, source.user_id, byInstance]);
 
   function open(dir: string, after?: string) {
     setLoading(true);
@@ -53,8 +55,8 @@ export default function TrialWorkspacePicker({ source, selected, onChange, disab
   }
 
   const shown = page?.relative_dir === request.dir ? page : undefined;
-  return <section aria-labelledby="trial-workspace-directory" className="space-y-2 rounded-[var(--cm-radius-panel)] border border-[var(--cm-border-subtle)] p-3">
-    <h4 id="trial-workspace-directory" className="font-medium">
+  return <section aria-labelledby={headingId} className="space-y-2 rounded-[var(--cm-radius-panel)] border border-[var(--cm-border-subtle)] p-3">
+    <h4 id={headingId} className="font-medium">
       {zh ? '工作区目录' : 'Workspace directory'} · #{source.instance_id}
     </h4>
     <div className="flex flex-wrap items-center gap-2">

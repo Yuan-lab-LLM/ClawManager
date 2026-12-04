@@ -90,3 +90,45 @@ func TestTrialNormalizePreservesConfigAndResetsBindings(t *testing.T) {
 		}
 	}
 }
+
+func TestTrialProRestoreAssignsClaimOnlyToBoundInstance(t *testing.T) {
+	s := trialFixture()
+	var target []Table
+	for _, table := range s.Tables {
+		columns := append([]Column(nil), table.Columns...)
+		for name := range trialReset[table.Name] {
+			columns = append(columns, Column{Name: name, Type: "varchar(255)", Nullable: true})
+		}
+		table.Columns, table.Rows = columns, nil
+		target = append(target, table)
+	}
+	for i, table := range s.Tables {
+		if table.Name == "instances" {
+			first := table.Rows[0]
+			first["instance_mode"], first["runtime_type"] = Text("pro"), Text("desktop")
+			second := cloneRow(first)
+			second["id"], second["openclaw_config_snapshot_id"] = Text("8"), Cell{Null: true}
+			s.Tables[i].Rows = append(table.Rows, second)
+		}
+	}
+	placement := Placement{Namespace: "cm-drill-fixture", StorageClass: "isolated", ProPVC: &TrialInstancePVC{
+		TrialInstanceChoice: TrialInstanceChoice{ID: 7, UserID: 1}, Runtime: "hermes", Claim: "new-pro-claim",
+	}}
+	plan, err := normalizeTrial(context.Background(), s, target, placement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range plan.Data.Tables {
+		if table.Name == "instances" && (table.Rows[0]["pvc_name"].String() != "new-pro-claim" || !table.Rows[1]["pvc_name"].Null) {
+			t.Fatalf("unexpected target claims: %q and %q", table.Rows[0]["pvc_name"].String(), table.Rows[1]["pvc_name"].String())
+		}
+	}
+	placement.ProPVC.UserID = 2
+	if _, err := normalizeTrial(context.Background(), s, target, placement); !errors.Is(err, ErrIsolation) {
+		t.Fatalf("placement with an unrelated owner returned %v", err)
+	}
+	placement.ProPVC.UserID, placement.ProPVC.Runtime = 1, "opencode"
+	if _, err := normalizeTrial(context.Background(), s, target, placement); !errors.Is(err, ErrIsolation) {
+		t.Fatalf("placement with an unrelated runtime returned %v", err)
+	}
+}

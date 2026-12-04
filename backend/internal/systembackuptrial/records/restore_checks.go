@@ -7,7 +7,17 @@ import (
 	"strings"
 )
 
-type Placement struct{ Namespace, StorageClass, PVC string }
+type Placement struct {
+	Namespace, StorageClass, PVC string
+	ProPVC                       *TrialInstancePVC
+	ProPVCs                      []TrialInstancePVC
+}
+
+type TrialInstancePVC struct {
+	TrialInstanceChoice
+	Runtime string
+	Claim   string
+}
 type RestorePlan struct {
 	Data             Snapshot
 	Users, Instances int

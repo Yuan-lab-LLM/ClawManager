@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"reflect"
 	"time"
 
 	"clawreef/internal/middleware"
@@ -40,6 +41,7 @@ func (s *Service) Register(api *gin.RouterGroup, users repository.UserRepository
 	admin.POST("/environment/prepare", s.handlePrepareEnvironment)
 	admin.GET("/backup-options", s.handleBackupOptions)
 	admin.GET("/backup-history", s.handleBackupHistory)
+	admin.GET("/backup-native-history/:runtime", s.handleBackupNativeHistory)
 	admin.GET("/backup-workspaces", s.handleBackupWorkspaces)
 	admin.GET("/backups/:id/transfer", s.handleExport)
 	admin.POST("/artifacts/import", s.handleImport)
@@ -69,6 +71,7 @@ func (s *Service) Register(api *gin.RouterGroup, users repository.UserRepository
 		s.start(c, task, s.backup)
 	})
 	admin.POST("/backups/:id/preflight", s.handleRestorePreflight)
+	admin.POST("/backups/:id/activate-runtime", s.handleActivateRuntime)
 	admin.POST("/backups/:id/restore", func(c *gin.Context) {
 		id := c.Param("id")
 		if !taskID.MatchString(id) {
@@ -155,9 +158,25 @@ func (s *Service) backup(ctx context.Context, task *Task) error {
 	task.Stage = "capture"
 	s.publish(*task)
 	uuid := s.value("SOURCE_UUID")
-	var snapshot domain.Snapshot
+	pro, err := s.selectedProWorkspace(task.selection)
+	if err != nil {
+		return err
+	}
+	items, claims, err := s.prepareInstanceCaptures(task.selection)
+	if err != nil {
+		return err
+	}
+	var selected *domain.TrialScope
 	if task.selection != nil && task.selection.Mode == "selected" {
-		snapshot, err = domain.CaptureSelectedTrial(ctx, source, limits, database, uuid, task.selection.TrialScope)
+		selected = &task.selection.TrialScope
+	}
+	var snapshot domain.Snapshot
+	if len(claims) != 0 {
+		snapshot, err = domain.CaptureTrialWithProClaims(ctx, source, limits, database, uuid, selected, claims)
+	} else if pro != nil {
+		snapshot, err = domain.CaptureProTrial(ctx, source, limits, database, uuid, selected, pro.instancePVC(pro.claim))
+	} else if selected != nil {
+		snapshot, err = domain.CaptureSelectedTrial(ctx, source, limits, database, uuid, *selected)
 	} else {
 		snapshot, err = domain.CaptureTrial(ctx, source, limits, database, uuid)
 	}
@@ -169,23 +188,46 @@ func (s *Service) backup(ctx context.Context, task *Task) error {
 		return err
 	}
 	m := manifest{SourceUUID: uuid, SHA256: digest, Counts: counts(snapshot)}
-	history, err := s.selectedHistory(ctx, task.selection, snapshot)
+	if pro != nil {
+		if pro.Runtime == "hermes" {
+			m.HermesPro = &pro.historySourceBinding
+		} else {
+			m.NativePro = &pro.nativeHistorySourceBinding
+		}
+	}
+	contents, err := captureInstanceContents(ctx, snapshot, items)
 	if err != nil {
 		return err
 	}
-	defer clear(history)
-	if len(history) != 0 {
-		descriptor, err := describeHistory(history, snapshot)
+	defer clearInstanceContents(contents)
+	for _, item := range contents {
+		m.Contents = append(m.Contents, item.descriptor)
+	}
+	var history []byte
+	defer func() { clear(history) }()
+	if task.selection != nil && task.selection.NativeSessions != nil {
+		history, m.NativeHistory, err = s.captureNativeHistory(ctx, *task.selection.NativeSessions, snapshot, m.NativePro)
 		if err != nil {
 			return err
 		}
-		m.Hermes = &descriptor
+	} else {
+		history, err = s.selectedHistory(ctx, task.selection, snapshot, m.HermesPro)
+		if err != nil {
+			return err
+		}
+		if len(history) != 0 {
+			descriptor, err := describeHistory(history, snapshot, m.HermesPro)
+			if err != nil {
+				return err
+			}
+			m.Hermes = &descriptor
+		}
 	}
 	var files []byte
 	if task.selection == nil {
 		files, m.Workspace, err = s.captureWorkspaceFiles(ctx, snapshot)
 	} else if task.selection.WorkspaceDir != nil {
-		files, m.Workspace, err = s.captureRegisteredWorkspace(ctx, snapshot, *task.selection.WorkspaceDir)
+		files, m.Workspace, err = s.captureRegisteredWorkspace(ctx, snapshot, *task.selection.WorkspaceDir, m.proWorkspace())
 	} else if task.selection.WorkspaceSHA256 != "" {
 		files, m.Workspace, err = s.captureSelectedWorkspaceFiles(ctx, snapshot, task.selection.WorkspaceSHA256)
 	}
@@ -212,6 +254,11 @@ func (s *Service) backup(ctx context.Context, task *Task) error {
 				return err
 			}
 		}
+		for _, item := range contents {
+			if err := item.write(w); err != nil {
+				return err
+			}
+		}
 		return domain.Encode(w, snapshot)
 	})
 	if err != nil {
@@ -230,11 +277,14 @@ func (s *Service) backup(ctx context.Context, task *Task) error {
 	if err != nil {
 		return err
 	}
-	defer clear(verified.hermes)
-	defer clear(verified.workspace)
+	defer verified.clearContent()
 	if verified.manifest.SHA256 != m.SHA256 || verified.manifest.SourceUUID != uuid ||
+		(m.HermesPro != nil && (verified.manifest.HermesPro == nil || *verified.manifest.HermesPro != *m.HermesPro)) ||
+		(m.NativePro != nil && (verified.manifest.NativePro == nil || *verified.manifest.NativePro != *m.NativePro)) ||
 		(m.Hermes != nil && (verified.manifest.Hermes == nil || *verified.manifest.Hermes != *m.Hermes)) ||
-		(m.Workspace != nil && (verified.manifest.Workspace == nil || *verified.manifest.Workspace != *m.Workspace)) {
+		(m.NativeHistory != nil && (verified.manifest.NativeHistory == nil || *verified.manifest.NativeHistory != *m.NativeHistory)) ||
+		(m.Workspace != nil && (verified.manifest.Workspace == nil || *verified.manifest.Workspace != *m.Workspace)) ||
+		!reflect.DeepEqual(verified.manifest.Contents, m.Contents) {
 		return errReadback
 	}
 	if _, err := staging.WriteUnpublishedFile(ctx, store.writer, task.ID+".receipt", func(w io.Writer) error {
@@ -248,9 +298,13 @@ func (s *Service) backup(ctx context.Context, task *Task) error {
 	if m.Hermes != nil {
 		task.Hermes = &m.Hermes.historyReceipt
 	}
+	if m.NativeHistory != nil {
+		task.NativeHistory = m.NativeHistory.receipt()
+	}
 	if m.Workspace != nil {
 		task.Workspace = &m.Workspace.workspaceFileReceipt
 	}
+	task.InstanceContents = m.contentReceipts()
 	return nil
 }
 
@@ -264,8 +318,7 @@ func (s *Service) restore(ctx context.Context, task *Task) error {
 	if err != nil {
 		return err
 	}
-	defer clear(bundle.hermes)
-	defer clear(bundle.workspace)
+	defer bundle.clearContent()
 	if task.expectedCiphertextSHA256 != "" && bundle.ciphertextSHA256 != task.expectedCiphertextSHA256 {
 		return errArtifactChanged
 	}
@@ -278,6 +331,20 @@ func (s *Service) restore(ctx context.Context, task *Task) error {
 		return err
 	}
 	defer targets.close()
+	items, err := s.instanceRestoreTargets(ctx, bundle, "")
+	if err != nil {
+		return err
+	}
+	defer items.close()
+	runtime, sessions := m.historySection()
+	if m.NativeHistory != nil || (m.HermesPro != nil && sessions != nil) {
+		if err := targets.history.run(ctx, "preflight", *sessions, bundle.history); err != nil {
+			if m.NativeHistory != nil {
+				return errNativeHistory
+			}
+			return errHistory
+		}
+	}
 	task.Counts, task.Readback = m.Counts, true
 	task.CiphertextSHA256 = bundle.ciphertextSHA256
 	task.Stage = "restore"
@@ -307,6 +374,8 @@ func (s *Service) restore(ctx context.Context, task *Task) error {
 	placement := domain.Placement{
 		Namespace:    s.value("RESTORE_NAMESPACE"),
 		StorageClass: s.value("RESTORE_STORAGE_CLASS"),
+		ProPVC:       targets.proPVC,
+		ProPVCs:      items.claims(),
 	}
 	plan, err := domain.RestoreTrial(ctx, db, target, source, placement)
 	db.Close()
@@ -314,7 +383,7 @@ func (s *Service) restore(ctx context.Context, task *Task) error {
 	s.publish(*task)
 	if err == nil {
 		err = domain.VerifyDrill(ctx, reader, target, plan)
-	} else if (m.Hermes != nil || m.Workspace != nil) && errors.Is(err, domain.ErrNotEmpty) {
+	} else if (sessions != nil || m.Workspace != nil || len(items) != 0) && errors.Is(err, domain.ErrNotEmpty) {
 		// A previous attempt may have committed SQL before importing user content.
 		// Resume only when the target still exactly matches the sealed SQL.
 		err = domain.VerifyRestoredTrial(ctx, reader, target, source, placement)
@@ -322,15 +391,25 @@ func (s *Service) restore(ctx context.Context, task *Task) error {
 	if err != nil {
 		return err
 	}
-	if m.Hermes != nil {
+	if sessions != nil {
 		task.Stage = "restore_hermes_history"
+		if runtime != "hermes" {
+			task.Stage = "restore_native_history"
+		}
 		s.publish(*task)
-		if err := targets.history.run(ctx, "restore", *m.Hermes, bundle.hermes); err != nil {
-			if err := targets.history.run(ctx, "verify", *m.Hermes, bundle.hermes); err != nil {
+		if err := targets.history.run(ctx, "restore", *sessions, bundle.history); err != nil {
+			if err := targets.history.run(ctx, "verify", *sessions, bundle.history); err != nil {
+				if runtime != "hermes" {
+					return errNativeHistory
+				}
 				return err
 			}
 		}
-		task.Hermes = &m.Hermes.historyReceipt
+		if m.NativeHistory != nil {
+			task.NativeHistory = m.NativeHistory.receipt()
+		} else {
+			task.Hermes = &sessions.historyReceipt
+		}
 	}
 	if m.Workspace != nil {
 		task.Stage = "restore_workspace_files"
@@ -339,6 +418,14 @@ func (s *Service) restore(ctx context.Context, task *Task) error {
 			return err
 		}
 		task.Workspace = &m.Workspace.workspaceFileReceipt
+	}
+	if len(items) != 0 {
+		task.Stage = "restore_instance_contents"
+		s.publish(*task)
+		if err := items.apply(ctx, "restore"); err != nil {
+			return err
+		}
+		task.InstanceContents = m.contentReceipts()
 	}
 	return nil
 }

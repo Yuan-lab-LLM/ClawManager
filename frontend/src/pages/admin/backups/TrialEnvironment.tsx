@@ -18,11 +18,12 @@ type Placement = {
   restore_write_secret?: string;
   restore_read_secret?: string;
   runtime_secret?: string;
+  runtime_activation?: { deployment: string; uid: string; container: string };
   hermes_history?: { user_id: number; instance_id: number; image: string; script_configmap: string; run_as_user: number };
   workspace_files?: TrialWorkspaceSource;
 };
 
-type PlacementReference = Exclude<keyof Placement, 'hermes_history' | 'workspace_files'>;
+type PlacementReference = Exclude<keyof Placement, 'hermes_history' | 'workspace_files' | 'runtime_activation'>;
 
 export type TrialEnvironmentStatus = {
   state: 'unregistered' | 'invalid' | 'registered' | 'waiting' | 'running' | 'prepared' | 'failed' | 'unavailable';

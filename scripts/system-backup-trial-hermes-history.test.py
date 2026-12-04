@@ -6,6 +6,7 @@ import socket
 import sqlite3
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -43,8 +44,8 @@ class SQLiteFixture:
         if not read_only:
             self.connection.executescript(
                 "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;"
-                "CREATE TABLE sessions(id TEXT PRIMARY KEY, title TEXT, parent_session_id TEXT);"
-                "CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, "
+                "CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, title TEXT, parent_session_id TEXT);"
+                "CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, "
                 "content TEXT, timestamp REAL);"
             )
 
@@ -100,6 +101,40 @@ class TrialHermesHistoryTest(unittest.TestCase):
     def capture(self):
         rows = history.capture(SQLiteFixture, self.source, self.base, ["child"])
         return {"format": history.FORMAT, "user_id": 7, "instance_id": 13, "sessions": rows}
+
+    def test_checkpointed_wal_opens_from_read_only_snapshot(self):
+        source = self.workspace("checkpointed")
+        state = source / "state.db"
+        db = SQLiteFixture(db_path=state)
+        try:
+            db.connection.execute("INSERT INTO sessions VALUES('closed','Checkpointed',NULL)")
+            db.connection.commit()
+        finally:
+            db.close()
+        self.assertFalse(state.with_suffix(".db-wal").exists())
+        read_only = SimpleNamespace(f_flag=1)
+        with patch.object(os, "ST_RDONLY", 1, create=True), patch.object(os, "statvfs", return_value=read_only, create=True):
+            self.assertTrue(history.source_sqlite_uri(state).endswith("immutable=1"))
+            self.assertEqual(history.source_inventory(source, "")["sessions"], [{"id": "closed", "title": "Checkpointed"}])
+            self.assertEqual([item["id"] for item in history.capture(SQLiteFixture, source, self.base, ["closed"])], ["closed"])
+            self.assertFalse(history.source_sqlite_uri(self.source / "state.db").endswith("immutable=1"))
+
+    def test_native_schema_migration_only_updates_the_frozen_copy(self):
+        class PortableSQLite(SQLiteFixture):
+            def __init__(self, *, db_path, read_only=False):
+                super().__init__(db_path=db_path, read_only=read_only)
+                if not read_only:
+                    self.connection.execute("CREATE TABLE system_prompts(prompt TEXT)")
+
+            def get_compression_lineage(self, identifier):
+                self.connection.execute("SELECT prompt FROM system_prompts").fetchall()
+                return super().get_compression_lineage(identifier)
+
+        sessions = history.capture(PortableSQLite, self.source, self.base, ["child"])
+        self.assertEqual([session["id"] for session in sessions], ["child", "parent"])
+        self.assertIsNone(self.native.connection.execute(
+            "SELECT name FROM sqlite_master WHERE name = 'system_prompts'"
+        ).fetchone())
 
     def test_wal_contents_and_parent_replayed_to_two_empty_targets(self):
         self.assertGreater((self.source / "state.db-wal").stat().st_size, 0)

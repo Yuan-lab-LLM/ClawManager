@@ -121,8 +121,8 @@ func readWorkspaceDirectories(ctx context.Context, mount *os.Root, mountedDir, r
 func (s *Service) handleBackupWorkspaces(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	query, err := url.ParseQuery(c.Request.URL.RawQuery)
-	if err != nil || len(query) > 2 || len(query["dir"]) > 1 || len(query["after"]) > 1 ||
-		len(query) != len(query["dir"])+len(query["after"]) ||
+	if err != nil || len(query["dir"]) > 1 || len(query["after"]) > 1 || len(query["instance_id"]) > 1 ||
+		len(query) != len(query["dir"])+len(query["after"])+len(query["instance_id"]) ||
 		(len(query["after"]) == 1 && !validWorkspaceDirectoryName(query.Get("after"))) {
 		c.JSON(http.StatusBadRequest, gin.H{"code": "invalid_backup_scope"})
 		return
@@ -134,7 +134,12 @@ func (s *Service) handleBackupWorkspaces(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"code": "trial_environment_source"})
 		return
 	}
-	registered, mountPath, err := s.workspaceSourceConfig(environment.Profile)
+	scoped, profile, err := s.inventoryService(*environment.Profile, query)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"code": "invalid_backup_scope"})
+		return
+	}
+	registered, mountPath, err := scoped.workspaceSourceConfig(&profile)
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"code": "workspace_files"})
 		return
@@ -154,8 +159,8 @@ func (s *Service) handleBackupWorkspaces(c *gin.Context) {
 		return
 	}
 	defer source.Close()
-	choice := domain.TrialInstanceChoice{ID: int64(registered.InstanceID), UserID: int64(registered.UserID)}
-	if err := domain.CheckTrialLiteOwner(ctx, source, database, s.value("SOURCE_UUID"), choice, registered.Runtime); err != nil {
+	binding := historySourceBinding{UserID: registered.UserID, InstanceID: registered.InstanceID}
+	if err := scoped.checkContentOwner(ctx, source, database, &profile, binding, registered.Runtime); err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"code": "workspace_files"})
 		return
 	}
@@ -176,14 +181,14 @@ func (s *Service) handleBackupWorkspaces(c *gin.Context) {
 	}{*registered, page})
 }
 
-func (s *Service) captureRegisteredWorkspace(ctx context.Context, snapshot domain.Snapshot, selection workspaceSelection) ([]byte, *workspaceManifest, error) {
+func (s *Service) captureRegisteredWorkspace(ctx context.Context, snapshot domain.Snapshot, selection workspaceSelection, pro *nativeHistorySourceBinding) ([]byte, *workspaceManifest, error) {
 	profile, err := s.environmentProfile()
 	if err != nil {
 		return nil, nil, domain.ErrTrialScope
 	}
 	registered, mountPath, err := s.workspaceSourceConfig(&profile)
 	if err != nil || registered.UserID != selection.UserID || registered.InstanceID != selection.InstanceID ||
-		registered.Runtime != selectedRuntime(snapshot, selection) {
+		registered.Runtime != selectedWorkspaceRuntime(snapshot, selection, pro) {
 		return nil, nil, domain.ErrTrialScope
 	}
 	relative, ok := registered.mountedPath(selection.RelativeDir)

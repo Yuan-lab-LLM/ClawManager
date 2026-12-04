@@ -29,14 +29,18 @@ func runtimeAdmissionProof(key []byte, backupID, ciphertextSHA, database, server
 }
 
 func readRuntimeAdmissionFile(root *os.Root, expected []byte) (bool, error) {
-	info, err := root.Lstat(runtimeAdmissionFile)
+	return readRuntimeProof(root, runtimeAdmissionFile, expected)
+}
+
+func readRuntimeProof(root *os.Root, name string, expected []byte) (bool, error) {
+	info, err := root.Lstat(name)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
 	if err != nil || !info.Mode().IsRegular() || info.Size() != sha256.Size {
 		return false, errRuntimeAdmission
 	}
-	file, err := root.Open(runtimeAdmissionFile)
+	file, err := root.Open(name)
 	if err != nil {
 		return false, errRuntimeAdmission
 	}

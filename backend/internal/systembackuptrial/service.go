@@ -31,7 +31,8 @@ import (
 )
 
 const maxEncoded = 64 << 20
-const maxTrialPlaintext = maxEncoded + maxHermesHistory + maxWorkspaceArchive + 4096
+const maxTrialHeader = 16 << 10
+const maxTrialPlaintext = maxEncoded + maxHermesHistory + maxWorkspaceArchive + maxTrialHeader
 
 var limits = domain.Limits{MaxRows: 100000, MaxBytes: maxEncoded}
 var taskID = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -41,17 +42,19 @@ var errReadback = errors.New("trial readback mismatch")
 var errArtifactChanged = errors.New("trial ciphertext differs from the checked backup")
 
 type Task struct {
-	ID                       string                `json:"id"`
-	BackupID                 string                `json:"backup_id,omitempty"`
-	Status                   string                `json:"status"`
-	Stage                    string                `json:"stage"`
-	Error                    string                `json:"error,omitempty"`
-	Readback                 bool                  `json:"readback_verified"`
-	BackupMode               string                `json:"backup_mode,omitempty"`
-	CiphertextSHA256         string                `json:"ciphertext_sha256,omitempty"`
-	Counts                   map[string]int        `json:"counts,omitempty"`
-	Hermes                   *historyReceipt       `json:"hermes_history,omitempty"`
-	Workspace                *workspaceFileReceipt `json:"workspace_files,omitempty"`
+	ID                       string                   `json:"id"`
+	BackupID                 string                   `json:"backup_id,omitempty"`
+	Status                   string                   `json:"status"`
+	Stage                    string                   `json:"stage"`
+	Error                    string                   `json:"error,omitempty"`
+	Readback                 bool                     `json:"readback_verified"`
+	BackupMode               string                   `json:"backup_mode,omitempty"`
+	CiphertextSHA256         string                   `json:"ciphertext_sha256,omitempty"`
+	Counts                   map[string]int           `json:"counts,omitempty"`
+	Hermes                   *historyReceipt          `json:"hermes_history,omitempty"`
+	NativeHistory            *nativeHistoryReceipt    `json:"native_history,omitempty"`
+	Workspace                *workspaceFileReceipt    `json:"workspace_files,omitempty"`
+	InstanceContents         []instanceContentReceipt `json:"instance_contents,omitempty"`
 	expectedCiphertextSHA256 string
 	selection                *backupSelection
 }
@@ -66,7 +69,10 @@ type Readiness struct {
 
 type Service struct {
 	env             func(string) string
+	instanceProfile *trialEnvironment
 	environmentJobs func(string) (environmentJobs, error)
+	runtimeResult   []runtimeRestoreInstance
+	runtimeResultID string
 	mu              sync.Mutex
 	task            *Task
 	checking        bool
@@ -290,11 +296,22 @@ type artifact struct {
 }
 
 type manifest struct {
-	SourceUUID string             `json:"source_uuid"`
-	SHA256     string             `json:"snapshot_sha256"`
-	Counts     map[string]int     `json:"counts"`
-	Hermes     *historyManifest   `json:"hermes_history,omitempty"`
-	Workspace  *workspaceManifest `json:"workspace_files,omitempty"`
+	SourceUUID    string                      `json:"source_uuid"`
+	SHA256        string                      `json:"snapshot_sha256"`
+	Counts        map[string]int              `json:"counts"`
+	Hermes        *historyManifest            `json:"hermes_history,omitempty"`
+	NativeHistory *nativeHistoryManifest      `json:"native_history,omitempty"`
+	Workspace     *workspaceManifest          `json:"workspace_files,omitempty"`
+	HermesPro     *historySourceBinding       `json:"hermes_pro,omitempty"`
+	NativePro     *nativeHistorySourceBinding `json:"native_pro,omitempty"`
+	Contents      []instanceContentManifest   `json:"instance_contents,omitempty"`
+}
+
+func (m manifest) historySection() (string, *historyManifest) {
+	if m.NativeHistory != nil {
+		return m.NativeHistory.Runtime, &m.NativeHistory.historyManifest
+	}
+	return "hermes", m.Hermes
 }
 
 func (s storage) metadata(id string) (artifact, error) {
@@ -324,9 +341,16 @@ func (s storage) metadataBytes(id string) (artifact, []byte, error) {
 type restoredArtifact struct {
 	snapshot         domain.Snapshot
 	manifest         manifest
-	hermes           []byte
+	history          []byte
 	workspace        []byte
+	contents         []instanceArchiveContent
 	ciphertextSHA256 string
+}
+
+func (a restoredArtifact) clearContent() {
+	clear(a.history)
+	clear(a.workspace)
+	clearInstanceContents(a.contents)
 }
 
 func readArtifactSection(r io.Reader, length, limit int) ([]byte, error) {
@@ -349,22 +373,27 @@ func (s storage) snapshot(ctx context.Context, id string, a artifact, master []b
 	if err := s.open(ctx, a.Receipt, key, binding(id), &plain, maxTrialPlaintext); err != nil {
 		return restoredArtifact{}, err
 	}
-	reader := bufio.NewReader(bytes.NewReader(plain.Bytes()))
+	reader := bufio.NewReaderSize(bytes.NewReader(plain.Bytes()), maxTrialHeader)
 	line, err := reader.ReadSlice('\n')
 	var m manifest
-	if err != nil || json.Unmarshal(line, &m) != nil || m.SourceUUID == "" {
+	if err != nil || json.Unmarshal(line, &m) != nil || m.SourceUUID == "" ||
+		(m.NativeHistory != nil && (m.Hermes != nil || !supportedNativeHistory(m.NativeHistory.Runtime))) ||
+		len(m.Contents) > maxInstanceContents || (len(m.Contents) != 0 &&
+		(m.Hermes != nil || m.NativeHistory != nil || m.Workspace != nil || m.proWorkspace() != nil)) {
 		return restoredArtifact{}, errReadback
 	}
 	var history, files []byte
+	var contents []instanceArchiveContent
 	verified := false
 	defer func() {
 		if !verified {
 			clear(history)
 			clear(files)
+			clearInstanceContents(contents)
 		}
 	}()
-	if m.Hermes != nil {
-		history, err = readArtifactSection(reader, m.Hermes.Bytes, maxHermesHistory)
+	if _, section := m.historySection(); section != nil {
+		history, err = readArtifactSection(reader, section.Bytes, maxHermesHistory)
 		if err != nil {
 			return restoredArtifact{}, err
 		}
@@ -374,6 +403,10 @@ func (s storage) snapshot(ctx context.Context, id string, a artifact, master []b
 		if err != nil {
 			return restoredArtifact{}, err
 		}
+	}
+	contents, err = readInstanceContents(reader, m.Contents)
+	if err != nil {
+		return restoredArtifact{}, err
 	}
 	snapshot, err := domain.Decode(reader, limits)
 	if err != nil {
@@ -386,21 +419,42 @@ func (s storage) snapshot(ctx context.Context, id string, a artifact, master []b
 	if err := domain.ValidateTrial(snapshot); err != nil {
 		return restoredArtifact{}, err
 	}
+	if err := m.verifyContent(snapshot, history, files); err != nil {
+		return restoredArtifact{}, err
+	}
+	for _, item := range contents {
+		if err := item.descriptor.single().verifyContent(snapshot, item.history, item.workspace); err != nil {
+			return restoredArtifact{}, err
+		}
+	}
+	verified = true
+	return restoredArtifact{snapshot: snapshot, manifest: m, history: history, workspace: files, contents: contents, ciphertextSHA256: a.Receipt.SHA256}, nil
+}
+
+func (m manifest) verifyContent(snapshot domain.Snapshot, history, files []byte) error {
+	if !m.validProWorkspace(snapshot) {
+		return errReadback
+	}
 	if m.Hermes != nil {
-		actual, err := describeHistory(history, snapshot)
+		actual, err := describeHistory(history, snapshot, m.HermesPro)
 		if err != nil || actual != *m.Hermes {
-			return restoredArtifact{}, errReadback
+			return errReadback
+		}
+	}
+	if m.NativeHistory != nil {
+		actual, err := describeNativeHistory(history, m.NativeHistory.Runtime, snapshot, nil, m.NativePro)
+		if err != nil || actual != *m.NativeHistory {
+			return errReadback
 		}
 	}
 	if m.Workspace != nil {
 		actual, err := describeWorkspaceFiles(files)
-		scope := selectedRuntime(snapshot, m.Workspace.workspaceSelection)
+		scope := selectedWorkspaceRuntime(snapshot, m.Workspace.workspaceSelection, m.proWorkspace())
 		if err != nil || actual != m.Workspace.workspaceFileReceipt || scope == "" || scope != m.Workspace.Runtime {
-			return restoredArtifact{}, errReadback
+			return errReadback
 		}
 	}
-	verified = true
-	return restoredArtifact{snapshot: snapshot, manifest: m, hermes: history, workspace: files, ciphertextSHA256: a.Receipt.SHA256}, nil
+	return nil
 }
 
 func (s *Service) restoreSettings() []string {
@@ -644,6 +698,8 @@ func category(err error) string {
 		return "workspace_files"
 	case errors.Is(err, errHistory):
 		return "hermes_history"
+	case errors.Is(err, errNativeHistory):
+		return "native_history"
 	case errors.Is(err, domain.ErrSchema):
 		return "schema"
 	case errors.Is(err, domain.ErrIsolation):

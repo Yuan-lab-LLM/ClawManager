@@ -81,19 +81,19 @@ func TestTrialWorkspaceRegisteredReadOnlyRoundTrip(t *testing.T) {
 	settings := map[string]string{"ENVIRONMENT_PROFILE_FILE": profileFile, "WORKSPACE_FILES_SELECTION_ROOT": readonly}
 	service := New(func(key string) string { return settings[strings.TrimPrefix(key, "SYSTEM_BACKUP_TRIAL_")] })
 	selection := workspaceSelection{UserID: 1, InstanceID: 7, RelativeDir: "project/sub/nested/selection"}
-	archive, manifest, err := service.captureRegisteredWorkspace(ctx, historySQLFixture(), selection)
+	archive, manifest, err := service.captureRegisteredWorkspace(ctx, historySQLFixture(), selection, nil)
 	if err != nil || manifest == nil || manifest.workspaceSelection != selection || bytes.Contains(archive, []byte("excluded workspace bytes")) {
 		t.Fatalf("scoped workspace capture failed: %+v %v", manifest, err)
 	}
 	defer clear(archive)
 	for _, invalid := range []workspaceSelection{{UserID: 2, InstanceID: 7, RelativeDir: selection.RelativeDir},
 		{UserID: 1, InstanceID: 7, RelativeDir: "project-copy/sub"}} {
-		if _, _, err := service.captureRegisteredWorkspace(ctx, historySQLFixture(), invalid); !errors.Is(err, domain.ErrTrialScope) {
+		if _, _, err := service.captureRegisteredWorkspace(ctx, historySQLFixture(), invalid, nil); !errors.Is(err, domain.ErrTrialScope) {
 			t.Fatalf("invalid selection returned %v", err)
 		}
 	}
 	settings["WORKSPACE_FILES_SELECTION_ROOT"] = t.TempDir()
-	if _, _, err := service.captureRegisteredWorkspace(ctx, historySQLFixture(), selection); !errors.Is(err, errWorkspaceFiles) {
+	if _, _, err := service.captureRegisteredWorkspace(ctx, historySQLFixture(), selection, nil); !errors.Is(err, errWorkspaceFiles) {
 		t.Fatalf("writable fixture mount returned %v", err)
 	}
 	root, err := os.OpenRoot(t.TempDir())

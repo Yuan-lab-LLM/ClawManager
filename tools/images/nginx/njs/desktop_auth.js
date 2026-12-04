@@ -20,7 +20,18 @@ var CONTROL_PLANE_FALLBACK = 'http://127.0.0.1:9001';
 var DENY = 'deny';
 
 function secret() {
-    return process.env.INSTANCE_ACCESS_TOKEN_SECRET || process.env.JWT_SECRET || '';
+    var dedicated = process.env.INSTANCE_ACCESS_TOKEN_SECRET;
+    var base = process.env.JWT_SECRET || '';
+    var backup = (process.env.SYSTEM_BACKUP_TRIAL_RUNTIME_BACKUP_ID || '').trim();
+    var activation = process.env.SYSTEM_BACKUP_TRIAL_RUNTIME_ACTIVATION_SHA256 || '';
+    if (dedicated || !base || !backup || !/^[a-f0-9]{64}$/.test(activation)) {
+        return dedicated || base;
+    }
+    // Match ActivatedRuntimeJWTSecret in the Go process. Its environment
+    // changes after admission and cannot change the sibling nginx workers.
+    return crypto.createHmac('sha256', base)
+        .update('clawmanager.trial-runtime-jwt.v1:' + backup + ':' + activation)
+        .digest('hex');
 }
 
 // Normalize base64url / base64 to pad-less standard base64 for comparison.

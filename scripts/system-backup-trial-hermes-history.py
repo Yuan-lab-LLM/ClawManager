@@ -69,6 +69,16 @@ def check_state_files(directory, *, empty):
         raise HistoryError("Hermes state database is missing")
 
 
+def source_sqlite_uri(source):
+    uri = source.as_uri() + "?mode=ro"
+    if (hasattr(os, "statvfs") and os.statvfs(source).f_flag & os.ST_RDONLY and
+            not any(os.path.lexists(source.with_name(source.name + suffix)) for suffix in ("-wal", "-journal"))):
+        # A stopped instance can leave a checkpointed database in WAL mode.
+        # SQLite otherwise tries to create WAL files on the read-only snapshot.
+        return uri + "&immutable=1"
+    return uri
+
+
 def freeze_sqlite(source, target):
     deadline = time.monotonic() + 60
 
@@ -76,7 +86,7 @@ def freeze_sqlite(source, target):
         if time.monotonic() > deadline or total_pages * page_size > MAX_SNAPSHOT:
             raise HistoryError("Hermes state snapshot exceeded its limits")
 
-    with contextlib.closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as reader:
+    with contextlib.closing(sqlite3.connect(source_sqlite_uri(source), uri=True)) as reader:
         page_size = reader.execute("PRAGMA page_size").fetchone()[0]
         pages = reader.execute("PRAGMA page_count").fetchone()[0]
         if pages * page_size > MAX_SNAPSHOT:
@@ -105,6 +115,10 @@ def capture(session_db, workspace, scratch, session_ids):
     with tempfile.TemporaryDirectory(prefix="hermes-history-", dir=scratch) as temporary:
         snapshot = Path(temporary) / "snapshot.db"
         freeze_sqlite(workspace / "state.db", snapshot)
+        # The portable SessionDB may be newer than the desktop that wrote the
+        # source. Its native schema migrations must run on the private copy.
+        with contextlib.closing(session_db(db_path=snapshot)):
+            pass
         with contextlib.closing(session_db(db_path=snapshot, read_only=True)) as database:
             rows = {}
             captured_bytes = 0
@@ -133,7 +147,7 @@ def valid_session_id(identifier):
 
 def source_inventory(workspace, after):
     check_state_files(workspace, empty=False)
-    uri = (workspace / "state.db").as_uri() + "?mode=ro"
+    uri = source_sqlite_uri(workspace / "state.db")
     with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=5)) as database:
         rows = database.execute(
             "SELECT id, substr(title,1,160) FROM sessions "

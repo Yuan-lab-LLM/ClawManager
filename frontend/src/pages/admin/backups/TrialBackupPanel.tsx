@@ -1,14 +1,17 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { isAxiosError } from 'axios';
 import { useI18n } from '../../../contexts/I18nContext';
 import api from '../../../services/api';
 import TrialEnvironment, { type TrialEnvironmentStatus, type TrialReadiness as Readiness } from './TrialEnvironment';
 import TrialBackupScope, { type TrialBackupSelection } from './TrialBackupScope';
+import TrialRestoreStartChecks, { type RestoreInstanceStart } from './TrialRestoreStartChecks';
+import { trialHistoryLabel, type TrialNativeSessionSource } from './trialHistoryRuntime';
 import {
   createTrialHandoff, downloadTrialBlob, downloadTrialJson, isTrialBackupID, matchesTrialHandoff, readTrialHandoff, type TrialRestoreHandoff,
 } from './trialRestoreHandoff';
 
 const route = '/admin/system-backup/trial';
+type RuntimeActivation = { backupID: string; namespace: string; proof: string };
 type Task = {
   id: string;
   backup_id?: string;
@@ -20,13 +23,38 @@ type Task = {
   ciphertext_sha256?: string;
   counts?: Record<string, number>;
   hermes_history?: { sessions: number; messages: number; transcript_sha256: string };
+  native_history?: { runtime: TrialNativeSessionSource['runtime']; sessions: number; messages: number; transcript_sha256: string };
   workspace_files?: { entries: number; file_bytes: number; archive_sha256: string };
+  instance_contents?: InstanceContentReceipt[];
 };
-type RestorePreflight = Pick<Task, 'readback_verified' | 'ciphertext_sha256' | 'counts' | 'hermes_history' | 'workspace_files'> & {
+type InstanceContentReceipt = Pick<Task, 'hermes_history' | 'native_history' | 'workspace_files'> & {
+  user_id: number;
+  instance_id: number;
+  runtime: keyof typeof trialHistoryLabel;
+  workspace_directory?: { relative_dir: string };
+};
+type RestorePreflight = Pick<Task, 'readback_verified' | 'ciphertext_sha256' | 'counts' | 'hermes_history' | 'native_history' | 'workspace_files' | 'instance_contents'> & {
   workspace_directory?: { user_id: number; instance_id: number; relative_dir: string };
   backup_id: string;
   missing?: string;
+  instance_starts?: RestoreInstanceStart[];
 };
+
+function InstanceContentReceipts({ items, zh }: { items?: InstanceContentReceipt[]; zh: boolean }) {
+  if (!items?.length) return null;
+  return <ul className="space-y-1">
+    {items.map((item) => {
+      const history = item.hermes_history ?? item.native_history;
+      return <li key={item.instance_id} className="break-words">
+        <span className="font-medium">{trialHistoryLabel[item.runtime]} · #{item.instance_id}</span>
+        {history && (zh ? ` · ${history.sessions} 场会话 · ${history.messages} 条消息`
+          : ` · ${history.sessions} sessions · ${history.messages} messages`)}
+        {item.workspace_files && (zh ? ` · ${item.workspace_files.entries} 项工作区内容`
+          : ` · ${item.workspace_files.entries} workspace entries`)}
+      </li>;
+    })}
+  </ul>;
+}
 
 const mountReadinessCodes = new Set(['source_credential', 'restore_credential', 'restore_read_credential', 'encryption_key']);
 
@@ -56,22 +84,28 @@ export default function TrialBackupPanel() {
   const [transferring, setTransferring] = useState<'download' | 'upload'>();
   const [importState, setImportState] = useState<'received' | 'invalid' | 'conflict' | 'unavailable'>();
   const [scopeOpen, setScopeOpen] = useState(false);
+  const [activation, setActivation] = useState<RuntimeActivation>();
+  const [activationError, setActivationError] = useState<'rejected' | 'unverified'>();
   const deliveryInput = useRef<HTMLInputElement>(null);
+  const activateAfterRestore = useRef<string>(undefined);
   const profile = ready?.environment?.profile;
   const mayAutofillBackup = !!ready && profile?.side !== 'target';
   const running = task?.status === 'running';
   const preparationRunning = ready?.environment?.state === 'running';
   const materialsPending = waitingForProjectedMaterials(ready);
-  const actionPending = running || busy || checkingBackup || preparing || readingHandoff || !!transferring;
+  const actionPending = running || busy || checkingBackup || preparing || readingHandoff || !!transferring || !!activation;
   const canStartBackup = !!ready && !ready.missing?.length && !actionPending;
   const handoffPlacementDiffers = !!handoff && !!ready && (profile?.side !== 'target' || !matchesTrialHandoff(handoff, profile));
   const canCheck = !!ready && !ready.restore_missing?.length && !actionPending && !handoffPlacementDiffers && isTrialBackupID(backupID);
   const matchingPreflight = preflight?.backup_id === backupID ? preflight : undefined;
   const handoffDigestDiffers = !!handoff && matchingPreflight?.readback_verified === true &&
     matchingPreflight.ciphertext_sha256 !== handoff.ciphertext_sha256;
-  const canRestore = canCheck && matchingPreflight?.readback_verified && !matchingPreflight.missing && !handoffDigestDiffers;
+  const canRestore = canCheck && (!matchingPreflight || (matchingPreflight.readback_verified && !matchingPreflight.missing && !handoffDigestDiffers));
   const exportHandoff = profile?.side === 'source' && task?.status === 'succeeded' && task.readback_verified && task.id === task.backup_id
     ? createTrialHandoff(profile, task.backup_id, task.ciphertext_sha256) : undefined;
+  const canActivate = profile?.side === 'target' && !!profile.target.runtime_activation &&
+    task?.status === 'succeeded' && task.readback_verified && task.id !== task.backup_id &&
+    isTrialBackupID(task.backup_id ?? '') && !!task.ciphertext_sha256;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -103,6 +137,7 @@ export default function TrialBackupPanel() {
   }, [preparationRunning, materialsPending]);
 
   useEffect(() => {
+    if (activation) return;
     const controller = new AbortController();
     let timer: number | undefined;
     async function poll() {
@@ -119,7 +154,69 @@ export default function TrialBackupPanel() {
     }
     void poll();
     return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [revision, mayAutofillBackup]);
+  }, [revision, mayAutofillBackup, activation]);
+
+  useEffect(() => {
+    if (!activation) return;
+    const controller = new AbortController();
+    const deadline = Date.now() + 180_000;
+    const { backupID, namespace, proof } = activation;
+    let timer: number | undefined;
+    async function pollRuntime() {
+      try {
+        const response = await fetch('/api/v1/trial-runtime/activation', {
+          headers: { 'X-Trial-Activation-Proof': proof },
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]),
+          cache: 'no-store',
+          redirect: 'error',
+        });
+        if (response.ok) {
+          const identity = await response.json() as { backup_id?: string; namespace?: string };
+          if (!controller.signal.aborted && identity.backup_id === backupID && identity.namespace === namespace) {
+            localStorage.removeItem('access_token');
+            localStorage.removeItem('refresh_token');
+            window.location.replace('/login?restored=1');
+            return;
+          }
+        }
+      } catch {
+        // The old pod exits before the new process serves the admission proof.
+      }
+      if (controller.signal.aborted) return;
+      if (Date.now() >= deadline) {
+        setActivationError('unverified');
+        setActivation(undefined);
+        return;
+      }
+      timer = window.setTimeout(pollRuntime, 2000);
+    }
+    void pollRuntime();
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [activation]);
+
+  const activateRuntime = useCallback(async () => {
+    if (actionPending || !canActivate || !task?.backup_id || !profile) return;
+    const proof = Array.from(crypto.getRandomValues(new Uint8Array(32)), (value) => value.toString(16).padStart(2, '0')).join('');
+    setActivationError(undefined);
+    setActivation({ backupID: task.backup_id, namespace: profile.target.namespace, proof });
+    try {
+      await api.post(`${route}/backups/${task.backup_id}/activate-runtime`, { proof, ciphertext_sha256: task.ciphertext_sha256 }, { timeout: 30_000 });
+    } catch (failure) {
+      // A rollout can close the connection before the old pod returns 202.
+      const code = isAxiosError<{ code?: string }>(failure) ? failure.response?.data?.code : undefined;
+      const status = isAxiosError(failure) ? failure.response?.status : undefined;
+      if (code || (status !== undefined && status < 500)) {
+        setActivationError('rejected');
+        setActivation(undefined);
+      }
+    }
+  }, [actionPending, canActivate, profile, task]);
+
+  useEffect(() => {
+    if (!task || activateAfterRestore.current !== task.id || !canActivate || actionPending) return;
+    activateAfterRestore.current = undefined;
+    void activateRuntime();
+  }, [actionPending, activateRuntime, canActivate, task]);
 
   function refreshReadiness() {
     setCheckingEnvironment(true);
@@ -166,17 +263,25 @@ export default function TrialBackupPanel() {
     setError(false);
     try {
       const suffix = restore ? '/backups/' + backupID + '/restore' : '/backups';
-      const digest = restore ? matchingPreflight?.ciphertext_sha256 : undefined;
+      let digest: string | undefined;
+      if (restore) {
+        const inspection = matchingPreflight ?? (await api.post<RestorePreflight>(`${route}/backups/${backupID}/preflight`)).data;
+        setPreflight(inspection);
+        if (inspection.backup_id !== backupID || !inspection.readback_verified || inspection.missing || !inspection.ciphertext_sha256 ||
+            (handoff && inspection.ciphertext_sha256 !== handoff.ciphertext_sha256)) return;
+        digest = inspection.ciphertext_sha256;
+      }
       const { data } = await api.post<Task>(route + suffix, selection,
         digest ? { params: { expected_ciphertext_sha256: digest } } : undefined);
+      if (restore && profile?.target.runtime_activation) activateAfterRestore.current = data.id;
       setTask(data);
       if (!restore) setBackupID('');
       if (selection) setScopeOpen(false);
+      refreshReadiness();
     } catch {
       setError(true);
     } finally {
       setBusy(false);
-      refreshReadiness();
     }
   }
 
@@ -255,7 +360,9 @@ export default function TrialBackupPanel() {
     prepare: '准备', capture: '采集', encrypt: '加密写入', readback: '独立读回',
     restore: '写入隔离库', verify: '恢复对账', done: '已完成',
     restore_hermes_history: '恢复 Hermes 对话', hermes_history: 'Hermes 对话无法校验或恢复',
+    restore_native_history: '恢复实例对话', native_history: '实例对话无法校验或恢复',
     restore_workspace_files: '恢复工作区文件', workspace_files: '工作区文件无法校验或恢复',
+    restore_instance_contents: '恢复各实例的会话和工作区',
     restore_workspace_instance: '目标工作区缺少实例根目录，请联系平台准备',
     backup_scope_changed: '选定范围或准备内容已变化，请重新读取后选择。',
     running: '运行中', succeeded: '成功', failed: '失败',
@@ -283,7 +390,9 @@ export default function TrialBackupPanel() {
     trial_artifact_import_unavailable: '接收器无法在导入卷写入并读回',
   } : {
     hermes_history: 'The target Hermes workspace failed its check',
+    restore_native_history: 'Restore instance history', native_history: 'Instance history could not be checked or restored',
     workspace_files: 'The target workspace files failed their check',
+    restore_instance_contents: 'Restore instance sessions and workspaces',
     restore_workspace_instance: 'Prepare the instance root directory on the target workspace',
     backup_scope_changed: 'The selection or prepared content changed. Reload the options and select again.',
     restore_artifact_configuration: 'Check the import directory and trial encryption key',
@@ -400,7 +509,9 @@ export default function TrialBackupPanel() {
         {checkingBackup ? (zh ? '正在检查备份…' : 'Checking backup…') : (zh ? '检查此备份' : 'Check this backup')}
       </button>
       <button type="button" className="app-button-primary max-md:min-h-11" disabled={!canRestore}
-        onClick={() => void start(true)}>{zh ? '恢复到隔离环境' : 'Restore to isolated target'}</button>
+        onClick={() => void start(true)}>{profile?.target.runtime_activation
+          ? (zh ? '恢复并启用隔离运行' : 'Restore and enable isolated runtime')
+          : (zh ? '恢复到隔离环境' : 'Restore to isolated target')}</button>
     </div>}
     {matchingPreflight && <div aria-live="polite" className="space-y-1 text-sm text-[var(--cm-text)]">
       <p className={matchingPreflight.missing || handoffDigestDiffers ? 'text-[var(--cm-warning)]' : 'text-[var(--cm-success)]'}>{matchingPreflight.missing
@@ -412,9 +523,15 @@ export default function TrialBackupPanel() {
       {matchingPreflight.counts && <p>{zh
         ? `${matchingPreflight.counts.users ?? 0} 个用户 · ${matchingPreflight.counts.instances ?? 0} 个实例`
         : `${matchingPreflight.counts.users ?? 0} users · ${matchingPreflight.counts.instances ?? 0} instances`}</p>}
+      <InstanceContentReceipts items={matchingPreflight.instance_contents} zh={zh} />
+      {!!matchingPreflight.instance_starts?.length && !handoffDigestDiffers &&
+        <TrialRestoreStartChecks key={matchingPreflight.backup_id} instances={matchingPreflight.instance_starts} zh={zh} />}
       {matchingPreflight.hermes_history && <p>{zh
         ? `${matchingPreflight.hermes_history.messages} 条 Hermes 消息`
         : `${matchingPreflight.hermes_history.messages} Hermes messages`}</p>}
+      {matchingPreflight.native_history && <p>{zh
+        ? `${matchingPreflight.native_history.messages} 条 ${trialHistoryLabel[matchingPreflight.native_history.runtime]} 消息`
+        : `${matchingPreflight.native_history.messages} ${trialHistoryLabel[matchingPreflight.native_history.runtime]} messages`}</p>}
       {matchingPreflight.workspace_files && <p>{zh
         ? `${matchingPreflight.workspace_files.entries} 项工作区内容`
         : `${matchingPreflight.workspace_files.entries} workspace entries`}</p>}
@@ -448,9 +565,25 @@ export default function TrialBackupPanel() {
         </details>
       </div>}
       {task.readback_verified && <p className="text-[var(--cm-success)]">{zh ? '独立读回校验通过' : 'Independent readback verified'}</p>}
+      {(canActivate || activation) && <div className="space-y-2">
+        <button type="button" className="app-button-primary max-md:min-h-11" aria-disabled={actionPending}
+          onClick={() => void activateRuntime()}>
+          {activation ? (zh ? '正在启用隔离运行入口…' : 'Enabling isolated runtime…')
+            : (zh ? '启用隔离运行入口' : 'Enable isolated runtime')}
+        </button>
+      </div>}
+      {activationError && <p role="alert" className="text-[var(--cm-error)]">
+        {activationError === 'rejected'
+          ? (zh ? '无法启用隔离运行入口。请核对恢复结果和目标部署登记。' : 'Cannot enable the isolated runtime. Check the restore result and target Deployment registration.')
+          : (zh ? '尚未确认隔离运行入口，请检查目标 Deployment 的滚动状态。' : 'The isolated runtime could not be verified. Check the target Deployment rollout.')}
+      </p>}
+      <InstanceContentReceipts items={task.instance_contents} zh={zh} />
       {task.hermes_history && <p>{zh
         ? `Hermes 对话 · ${task.hermes_history.sessions} 个会话 · ${task.hermes_history.messages} 条消息`
         : `Hermes history · ${task.hermes_history.sessions} sessions · ${task.hermes_history.messages} messages`}</p>}
+      {task.native_history && <p>{zh
+        ? `${trialHistoryLabel[task.native_history.runtime]} 对话 · ${task.native_history.sessions} 个会话 · ${task.native_history.messages} 条消息`
+        : `${trialHistoryLabel[task.native_history.runtime]} history · ${task.native_history.sessions} sessions · ${task.native_history.messages} messages`}</p>}
       {task.workspace_files && <p>{zh
         ? `工作区文件 · ${task.workspace_files.entries} 项 · ${task.workspace_files.file_bytes.toLocaleString()} 字节`
         : `Workspace files · ${task.workspace_files.entries} entries · ${task.workspace_files.file_bytes.toLocaleString()} bytes`}</p>}

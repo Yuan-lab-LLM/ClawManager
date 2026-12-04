@@ -106,6 +106,21 @@ func normalizeTrial(ctx context.Context, source Snapshot, target []Table, placem
 	if placement.Namespace == "" || placement.StorageClass == "" {
 		return RestorePlan{}, ErrIsolation
 	}
+	if placement.ProPVC != nil && len(placement.ProPVCs) != 0 {
+		return RestorePlan{}, ErrIsolation
+	}
+	if placement.ProPVC != nil {
+		placement.ProPVCs = []TrialInstancePVC{*placement.ProPVC}
+	}
+	claims := make(map[string]bool, len(placement.ProPVCs))
+	instances := make(map[int64]bool, len(placement.ProPVCs))
+	for _, pvc := range placement.ProPVCs {
+		if placement.PVC != "" || pvc.Claim == "" || claims[pvc.Claim] || instances[pvc.ID] ||
+			!HasTrialProInstance(source, pvc.TrialInstanceChoice, pvc.Runtime) {
+			return RestorePlan{}, ErrIsolation
+		}
+		claims[pvc.Claim], instances[pvc.ID] = true, true
+	}
 	targets := make(map[string]Table, len(target))
 	for _, t := range target {
 		if _, repeated := targets[t.Name]; repeated {
@@ -192,6 +207,16 @@ func planTrialTable(source, target Table, placement Placement) (Table, error) {
 			set(row, "storage_class", Text(placement.StorageClass))
 			if placement.PVC != "" {
 				set(row, "pvc_name", Text(placement.PVC))
+			}
+			for _, pvc := range placement.ProPVCs {
+				if !matchesTrialProInstance(archived, pvc.TrialInstanceChoice, pvc.Runtime) {
+					continue
+				}
+				if !hasColumn(out, "pvc_name") {
+					return Table{}, ErrSchema
+				}
+				set(row, "pvc_name", Text(pvc.Claim))
+				break
 			}
 		}
 		out.Rows = append(out.Rows, row)

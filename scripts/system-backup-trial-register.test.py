@@ -41,6 +41,38 @@ class TrialRegistrationTests(unittest.TestCase):
         self.assertEqual({item["metadata"]["name"] for item in items}, {"trial-key", "trial-target-reader", "trial-target-writer", "trial-target-runtime"})
         self.assertTrue(all(item["type"] == "Opaque" and "data" not in item and "stringData" not in item for item in items))
 
+    def test_runtime_activation_grants_access_to_only_the_registered_deployment(self):
+        target = self.config["target"]
+        target["runtime_activation"] = {"deployment": "clawmanager", "container": "app",
+                                        "uid": "77777777-8888-4999-8aaa-bbbbbbbbbbbb"}
+        REGISTER["validate"](self.config)
+        specs = REGISTER["registration_manifests"](self.config, "target").split("\n---\n")
+        role, binding = (json.loads(spec) for spec in specs[-2:])
+        self.assertEqual(role["rules"], [{"apiGroups": ["apps"], "resources": ["deployments"],
+                                          "resourceNames": ["clawmanager"], "verbs": ["get", "patch"]}])
+        self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": target["service_account"],
+                                                "namespace": target["namespace"]}])
+        deployment = self.deployment("target")
+        REGISTER["app_patch"](self.config, "target", deployment, "app")
+        deployment["metadata"]["name"] = "different"
+        with self.assertRaisesRegex(ValueError, "registered runtime activation target"):
+            REGISTER["app_patch"](self.config, "target", deployment, "app")
+
+    def test_start_inspection_reads_only_named_target_resources(self):
+        self.config["instance_contents"] = [{"target_workspace_claim": "fixture-pro-restored"}]
+        specs = REGISTER["registration_manifests"](self.config, "target").split("\n---\n")
+        role, binding = (json.loads(spec) for spec in specs[-2:])
+        target = self.config["target"]
+        self.assertEqual(role["metadata"]["namespace"], target["namespace"])
+        self.assertEqual(role["rules"], [
+            {"apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["get"],
+             "resourceNames": ["hermes-runtime", "openclaw-runtime", "opencode-runtime", "deepseek-harness-runtime"]},
+            {"apiGroups": [""], "resources": ["persistentvolumeclaims"], "verbs": ["get"],
+             "resourceNames": sorted(["fixture-pro-restored", target["workspace_claim"]])},
+        ])
+        self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": target["service_account"],
+                                                "namespace": target["namespace"]}])
+
     def test_yaml_like_names_stay_strings(self):
         self.config["source"]["prepare"]["service_account"] = "null"
         self.config["source"]["prepare"]["job_name"] = "true"
@@ -127,7 +159,7 @@ class TrialRegistrationTests(unittest.TestCase):
         first = REGISTER["app_patch"](self.config, "source", observed, "app")
         self.assertNotIn("synthetic-must-stay-out-of-patch", json.dumps(first))
         self.assertTrue(any(op["path"].endswith("/env/-") for op in first))
-        volumes, mounts, env = REGISTER["app_materials"](self.config["source"], "source")
+        volumes, mounts, env = REGISTER["app_materials"](self.config, "source")
         pod["volumes"], app["volumeMounts"] = volumes, mounts
         app["env"] += [item if item["value"] else {"name": item["name"]} for item in env]
         self.assertTrue(all(op["op"] == "test" for op in REGISTER["app_patch"](self.config, "source", observed, "app")))
@@ -196,7 +228,7 @@ class TrialRegistrationTests(unittest.TestCase):
                 observed = self.deployment("target")
                 pod = observed["spec"]["template"]["spec"]
                 pod["securityContext"] = {"fsGroup": local["prepare"]["volume_group"]}
-                volumes, mounts, env = REGISTER["app_materials"](local, "target")
+                volumes, mounts, env = REGISTER["app_materials"](self.config, "target")
                 pod["volumes"] = volumes
                 pod["containers"][1].update(env=env, volumeMounts=mounts)
                 if existing_importer:
@@ -296,6 +328,37 @@ class TrialRegistrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "private collector mounts"):
             REGISTER["app_patch"](self.config, "source", observed, "app")
 
+    def test_mixed_lite_instances_share_a_volume_but_keep_private_mounts(self):
+        source, target = self.config["source"], self.config["target"]
+        source["workspace_claim"] = "shared-snapshot"
+        self.config["instance_contents"] = [
+            {
+                "source_workspace_claim": source["workspace_claim"],
+                "target_workspace_claim": target["workspace_claim"],
+                "hermes_history": {"image": "registry.example/hermes@sha256:" + "a" * 64,
+                                   "script_configmap": "hermes-history", "user_id": 7,
+                                   "instance_id": instance, "run_as_user": 1000},
+                "workspace_files": {"user_id": 7, "instance_id": instance, "runtime": "hermes",
+                                    "relative_root": "home/projects"},
+            }
+            for instance in (13, 14)
+        ]
+        REGISTER["validate"](self.config)
+        pod = self.deployment("source")["spec"]["template"]["spec"]
+        pod["securityContext"] = {"fsGroup": source["prepare"]["volume_group"]}
+        volumes, mounts, env, workers = REGISTER["instance_content_materials"](
+            self.config, "source", pod, pod["containers"][1], [])
+        shared, = [v for v in volumes if "persistentVolumeClaim" in v]
+        self.assertTrue(shared["persistentVolumeClaim"]["readOnly"])
+        for identity, worker in zip((13, 14), workers):
+            home = f"hermes/user-7/instance-{identity}/home"
+            worker_mount, = [m for m in worker["volumeMounts"] if m["name"] == shared["name"]]
+            self.assertEqual(worker_mount["subPath"], home)
+            self.assertTrue(worker_mount["readOnly"])
+            self.assertIn(home + "/projects", {m.get("subPath") for m in mounts})
+            self.assertIn({"name": f"SYSTEM_BACKUP_TRIAL_CONTENT_{identity}_HERMES_HISTORY_SOURCE_SOCKET",
+                           "value": f"/run/clawmanager-trial/c-{identity}/history.sock"}, env)
+
     def test_workspace_selection_mounts_only_the_registered_subtree(self):
         local = self.config["source"]
         local["workspace_claim"] = "workspace-snapshot"
@@ -320,6 +383,261 @@ class TrialRegistrationTests(unittest.TestCase):
         local["workspace_files"]["relative_root"] = "home/../other"
         with self.assertRaisesRegex(ValueError, "approved relative root"):
             REGISTER["validate"](self.config)
+
+    def test_hermes_pro_mounts_dedicated_claims_and_requires_the_instance_namespace(self):
+        source, target = self.config["source"], self.config["target"]
+        source["workspace_claim"] = "pro-snapshot"
+        source["hermes_history"] = {
+            "image": "registry.example/hermes@sha256:" + "a" * 64,
+            "script_configmap": "hermes-pro-collector-v1",
+            "user_id": 7, "instance_id": 13, "run_as_user": 1000, "pro_source_claim": "original-pro-claim",
+        }
+        source["workspace_files"] = {"user_id": 7, "instance_id": 13, "runtime": "hermes", "relative_root": "home/workspace"}
+        target["namespace"] = "cm-drill-hermes-pro-user-7"
+        REGISTER["validate"](self.config)
+        for side in ("source", "target"):
+            with self.subTest(side=side):
+                observed = self.deployment(side)
+                pod = observed["spec"]["template"]["spec"]
+                pod["securityContext"] = {"fsGroup": self.config[side]["prepare"]["volume_group"]}
+                patch = REGISTER["app_patch"](self.config, side, observed, "app")
+                added = {op["path"]: op["value"] for op in patch if op["op"] == "add"}
+                prefix = "/spec/template/spec"
+                worker = added[prefix + "/containers/-"]
+                volumes = added[prefix + "/volumes"]
+                claim_name = self.config[side]["workspace_claim"]
+                volume, = [vol for vol in volumes if vol.get("persistentVolumeClaim", {}).get("claimName") == claim_name]
+                mounts = added[prefix + "/containers/1/volumeMounts"]
+                app_mount, = [mnt for mnt in mounts if mnt["name"] == volume["name"]]
+                worker_mount, = [mnt for mnt in worker["volumeMounts"] if mnt["name"] == volume["name"]]
+                self.assertEqual(worker["command"][:2], ["/bin/sh", "-ec"])
+                self.assertIn('/usr/local/lib/hermes-agent/venv/bin/python -B /trial-script/history.py "$@"', worker["command"][2])
+                self.assertIn('/opt/hermes-agent/.venv/bin/python -B /trial-script/history.py "$@"', worker["command"][2])
+                self.assertTrue(worker_mount["mountPath"].endswith("/hermes/user-7/instance-13/home"))
+                if side == "source":
+                    self.assertTrue(app_mount["readOnly"])
+                    self.assertTrue(worker_mount["readOnly"])
+                    self.assertEqual(app_mount["subPath"], "workspace")
+                else:
+                    self.assertEqual(app_mount, worker_mount)
+                    self.assertEqual(worker["args"][0], "serve")
+                    pod["containers"][0]["volumeMounts"] = [{"name": volume["name"], "mountPath": "/unsafe"}]
+                    with self.assertRaisesRegex(ValueError, "Pro workspace to another mount"):
+                        REGISTER["app_patch"](self.config, side, observed, "app")
+        for field, value in (("namespace", "cm-drill-hermes-pro-user-8"), ("workspace_storage_class", "unrelated")):
+            wrong = copy.deepcopy(self.config)
+            wrong["target"][field] = value
+            with self.assertRaisesRegex(ValueError, "Hermes Pro"):
+                REGISTER["validate"](wrong)
+
+    def test_native_pro_mounts_the_dedicated_instance_claim(self):
+        template = "/spec/template/spec"
+        for runtime in ("opencode", "openclaw", "deepseek-harness"):
+            with self.subTest(runtime=runtime):
+                config = copy.deepcopy(self.config)
+                source, target = config["source"], config["target"]
+                source["workspace_claim"] = "pro-snapshot"
+                source["native_history"] = {
+                    "runtime": runtime, "image": f"registry.example/{runtime}@sha256:" + "a" * 64,
+                    "script_configmap": f"{runtime}-pro-history-v1", "user_id": 7, "instance_id": 13,
+                    "run_as_user": 1000, "source_project_root": "/config/workspace/project",
+                    "target_project_root": "/config/workspace/restored", "pro_source_claim": "original-pro-claim",
+                }
+                source["workspace_files"] = {"user_id": 7, "instance_id": 13, "runtime": runtime,
+                                             "relative_root": "home/workspace"}
+                target["namespace"] = "cm-drill-native-pro-user-7"
+                REGISTER["validate"](config)
+                for side in ("source", "target"):
+                    observed = self.deployment(side)
+                    observed["metadata"]["namespace"] = config[side]["namespace"]
+                    pod = observed["spec"]["template"]["spec"]
+                    pod["securityContext"] = {"fsGroup": config[side]["prepare"]["volume_group"]}
+                    patch = REGISTER["app_patch"](config, side, observed, "app")
+                    added = {op["path"]: op["value"] for op in patch if op["op"] == "add"}
+                    claim = config[side]["workspace_claim"]
+                    volume, = [v for v in added[template + "/volumes"]
+                               if v.get("persistentVolumeClaim", {}).get("claimName") == claim]
+                    worker = added[template + "/containers/-"]
+                    worker_mount, = [m for m in worker["volumeMounts"] if m["name"] == volume["name"]]
+                    app_mount, = [m for m in added[template + "/containers/1/volumeMounts"]
+                                  if m["name"] == volume["name"]]
+                    base = "/workspaces" if side == "source" else "/run/clawmanager-trial/workspace"
+                    self.assertEqual(worker_mount["mountPath"], f"{base}/{runtime}/user-7/instance-13/home")
+                    self.assertNotIn("subPath", worker_mount)
+                    self.assertEqual(worker_mount.get("readOnly", False), side == "source")
+                    self.assertIn(source["native_history"][side + "_project_root"], worker["args"])
+                    if side == "source":
+                        self.assertTrue(app_mount["readOnly"])
+                        self.assertEqual(app_mount["subPath"], "workspace")
+                    else:
+                        self.assertEqual(app_mount, worker_mount)
+                        env = {e["name"].removeprefix(REGISTER["TRIAL_ENV"]): e["value"]
+                               for e in added[template + "/containers/1/env"]}
+                        self.assertEqual(env["NATIVE_HISTORY_TARGET_ROOT"], base)
+                        self.assertEqual(env["WORKSPACE_FILES_TARGET_ROOT"], base)
+                        pod["containers"][0]["volumeMounts"] = [{"name": volume["name"], "mountPath": "/unsafe"}]
+                        with self.assertRaisesRegex(ValueError, "Pro workspace to another mount"):
+                            REGISTER["app_patch"](config, side, observed, "app")
+                for field in ("source_project_root", "target_project_root"):
+                    wrong = copy.deepcopy(config)
+                    wrong["source"]["native_history"][field] = "/config-other/workspace"
+                    with self.assertRaisesRegex(ValueError, "Native Pro"):
+                        REGISTER["validate"](wrong)
+
+    def test_opencode_history_mounts_only_the_registered_instance_home(self):
+        source = self.config["source"]
+        source["workspace_claim"] = "opencode-snapshot"
+        source["native_history"] = {"runtime": "opencode", "image": "registry.example/opencode@sha256:" + "a" * 64,
+                                    "script_configmap": "opencode-history-v1", "user_id": 7, "instance_id": 13,
+                                    "run_as_user": 200013, "source_project_root": "/original/projects",
+                                    "target_project_root": "/isolated/projects"}
+        source["workspace_files"] = {"user_id": 7, "instance_id": 13, "runtime": "opencode", "relative_root": "workspace"}
+        REGISTER["validate"](self.config)
+        template = "/spec/template/spec"
+        native_home = "opencode/user-7/instance-13/home"
+        for side, root in (("source", "/workspaces"), ("target", REGISTER["APP_MATERIALS"] + "/workspace")):
+            with self.subTest(side=side):
+                local = self.config[side]
+                script = REGISTER["native_history_script"](self.config, side)
+                self.assertEqual(script["metadata"]["namespace"], local["namespace"])
+                self.assertTrue(script["immutable"])
+                self.assertEqual(set(script["data"]), {"history.py", "system_backup_trial_opencode_store.py"})
+                observed = self.deployment(side)
+                pod = observed["spec"]["template"]["spec"]
+                pod["securityContext"] = {"fsGroup": local["prepare"]["volume_group"]}
+                patch = REGISTER["app_patch"](self.config, side, observed, "app")
+                added = {op["path"]: op["value"] for op in patch if op["op"] == "add"}
+                workspace, = [v for v in added[template + "/volumes"]
+                              if v.get("persistentVolumeClaim", {}).get("claimName") == local["workspace_claim"]]
+                worker = added[template + "/containers/-"]
+                worker_mount, = [m for m in worker["volumeMounts"] if m["name"] == workspace["name"]]
+                self.assertIn("serve-workspace-" + side, worker["args"])
+                self.assertIn(source["native_history"][side + "_project_root"], worker["args"])
+                self.assertEqual(worker_mount["subPath"], native_home)
+                self.assertEqual(worker_mount["mountPath"], root + "/" + native_home)
+                self.assertEqual(worker_mount.get("readOnly", False), side == "source")
+                self.assertEqual(workspace["persistentVolumeClaim"].get("readOnly", False), side == "source")
+                self.assertTrue(any(m["name"] == "trial-opencode-no-token" for m in worker["volumeMounts"]))
+
+                app = pod["containers"][1]
+                pod["volumes"] = added[template + "/volumes"]
+                app["volumeMounts"] = added[template + "/containers/1/volumeMounts"]
+                app["env"] = added[template + "/containers/1/env"]
+                pod["containers"].append(worker)
+                app_mount, = [m for m in app["volumeMounts"] if m["name"] == workspace["name"]]
+                env = {e["name"].removeprefix(REGISTER["TRIAL_ENV"]): e["value"] for e in app["env"]}
+                socket, = [m for m in app["volumeMounts"] if m["name"] == "trial-opencode-socket"]
+                self.assertTrue(socket["readOnly"])
+                self.assertEqual(env[f"NATIVE_HISTORY_{side.upper()}_SOCKET"], socket["mountPath"] + "/history.sock")
+                if side == "source":
+                    self.assertEqual(app_mount["subPath"], "opencode/user-7/instance-13/workspace")
+                    self.assertEqual(env["NATIVE_HISTORY_SOURCE_ROOT"], "/original/projects")
+                else:
+                    self.assertEqual(env["NATIVE_HISTORY_TARGET_ROOT"], root)
+                    self.assertEqual(env["WORKSPACE_FILES_TARGET_ROOT"], app_mount["mountPath"])
+                self.assertTrue(all(op["op"] == "test" for op in REGISTER["app_patch"](self.config, side, observed, "app")))
+                pod["hostNetwork"] = True
+                with self.assertRaisesRegex(ValueError, "isolated processes and networking"):
+                    REGISTER["app_patch"](self.config, side, observed, "app")
+
+        source["native_history"]["target_project_root"] = "/isolated/../projects"
+        with self.assertRaisesRegex(ValueError, "canonical project roots"):
+            REGISTER["validate"](self.config)
+
+    def test_openclaw_history_registers_its_worker_and_scoped_mount(self):
+        source = self.config["source"]
+        source["workspace_claim"] = "openclaw-snapshot"
+        source["native_history"] = {"runtime": "openclaw", "image": "registry.example/openclaw@sha256:" + "a" * 64,
+                                    "script_configmap": "openclaw-history-v1", "user_id": 7, "instance_id": 42,
+                                    "run_as_user": 200042, "source_project_root": "/origin/project",
+                                    "target_project_root": "/target/project"}
+        source["workspace_files"] = {"user_id": 7, "instance_id": 42, "runtime": "openclaw", "relative_root": "workspace"}
+        REGISTER["validate"](self.config)
+        template = "/spec/template/spec"
+        for side in ("source", "target"):
+            with self.subTest(side=side):
+                local = self.config[side]
+                observed = self.deployment(side)
+                pod = observed["spec"]["template"]["spec"]
+                pod["securityContext"] = {"fsGroup": local["prepare"]["volume_group"]}
+                added = {op["path"]: op["value"] for op in REGISTER["app_patch"](self.config, side, observed, "app") if op["op"] == "add"}
+                worker = added[template + "/containers/-"]
+                self.assertEqual(worker["name"], "trial-openclaw-history")
+                self.assertEqual(worker["args"][0], side)
+                self.assertIn("/usr/local/lib/node_modules/openclaw/openclaw.mjs", worker["args"])
+                workspace = next(v for v in added[template + "/volumes"] if v.get("persistentVolumeClaim", {}).get("claimName") == local["workspace_claim"])
+                mount, = [m for m in worker["volumeMounts"] if m["name"] == workspace["name"]]
+                self.assertEqual(mount["subPath"], "openclaw/user-7/instance-42/home")
+                self.assertEqual(mount.get("readOnly", False), side == "source")
+                app_mounts = added[template + "/containers/1/volumeMounts"]
+                self.assertIn({"name": "trial-openclaw-socket", "mountPath": "/run/clawmanager-trial/openclaw", "readOnly": True}, app_mounts)
+                mount_path = next(m["mountPath"] for m in app_mounts if m["name"] == workspace["name"])
+                self.assertTrue(mount["mountPath"].startswith(mount_path + "/") if side == "target" else mount["mountPath"].startswith("/workspaces/"))
+                if side == "target":
+                    self.assertEqual(mount_path, "/run/clawmanager-trial/workspace")
+                    env = {e["name"].removeprefix(REGISTER["TRIAL_ENV"]): e["value"]
+                           for e in added[template + "/containers/1/env"]}
+                    self.assertEqual(env["WORKSPACE_FILES_TARGET_ROOT"], mount_path)
+                    self.assertEqual(env["NATIVE_HISTORY_TARGET_ROOT"], mount_path)
+                    self.assertEqual(worker["args"][worker["args"].index("--storage-root") + 1], mount_path)
+                script = REGISTER["native_history_script"](self.config, side)
+                self.assertTrue(script["immutable"])
+                self.assertIn("class OpenClawHistory", script["data"]["history.py"])
+                self.assertIn("system-backup-trial-openclaw-history.mjs", script["data"])
+
+    def test_workspace_only_uses_the_real_mount_for_openclaw_and_deepseek(self):
+        source = self.config["source"]
+        for runtime in ("openclaw", "deepseek-harness"):
+            with self.subTest(runtime=runtime):
+                source["workspace_claim"] = runtime + "-snapshot"
+                source["workspace_files"] = {"user_id": 7, "instance_id": 42, "runtime": runtime, "relative_root": "workspace"}
+                observed = self.deployment("target")
+                patch = REGISTER["app_patch"](self.config, "target", observed, "app")
+                added = {op["path"]: op["value"] for op in patch if op["op"] == "add"}
+                app = "/spec/template/spec/containers/1"
+                workspace = next(m for m in added[app + "/volumeMounts"] if m["name"] == "trial-app-workspace")
+                self.assertEqual(workspace["mountPath"], "/run/clawmanager-trial/workspace")
+                env = {e["name"].removeprefix(REGISTER["TRIAL_ENV"]): e["value"] for e in added[app + "/env"]}
+                self.assertEqual(env["WORKSPACE_FILES_TARGET_ROOT"], workspace["mountPath"])
+
+    def test_deepseek_history_registers_source_and_target_worker(self):
+        source = self.config["source"]
+        source["workspace_claim"] = "deepseek-snapshot"
+        source["native_history"] = {"runtime": "deepseek-harness", "image": "registry.example/deepseek@sha256:" + "a" * 64,
+                                    "script_configmap": "deepseek-history-v1", "user_id": 7, "instance_id": 42,
+                                    "run_as_user": 200042, "source_project_root": "/origin/project",
+                                    "target_project_root": "/target/project"}
+        source["workspace_files"] = {"user_id": 7, "instance_id": 42, "runtime": "deepseek-harness", "relative_root": "workspace"}
+        REGISTER["validate"](self.config)
+        for side in ("source", "target"):
+            with self.subTest(side=side):
+                local = self.config[side]
+                observed = self.deployment(side)
+                observed["spec"]["template"]["spec"]["securityContext"] = {"fsGroup": local["prepare"]["volume_group"]}
+                patch = REGISTER["app_patch"](self.config, side, observed, "app")
+                worker, = [op["value"] for op in patch if op["path"] == "/spec/template/spec/containers/-"]
+                self.assertEqual(worker["name"], "trial-deepseek-harness-history")
+                self.assertEqual(worker["args"][0], side)
+                self.assertIn("/usr/local/lib/node_modules/@deepseek-ai/dsh/package.json", worker["args"])
+                self.assertIn("/run/clawmanager-trial/deepseek-harness/history.sock", worker["args"])
+                mount, = [m for m in worker["volumeMounts"] if "subPath" in m]
+                self.assertEqual(mount["subPath"], "deepseek-harness/user-7/instance-42/home")
+                self.assertEqual(mount.get("readOnly", False), side == "source")
+                if side == "target":
+                    workspace_root = "/run/clawmanager-trial/workspace"
+                    self.assertEqual(mount["mountPath"], workspace_root + "/" + mount["subPath"])
+                    self.assertEqual(worker["args"][worker["args"].index("--storage-root") + 1], workspace_root)
+                    app = "/spec/template/spec/containers/1"
+                    added = {op["path"]: op["value"] for op in patch if op["op"] == "add"}
+                    workspace = next(m for m in added[app + "/volumeMounts"] if m["name"] == "trial-app-workspace")
+                    self.assertEqual(workspace["mountPath"], workspace_root)
+                    env = {e["name"].removeprefix(REGISTER["TRIAL_ENV"]): e["value"] for e in added[app + "/env"]}
+                    self.assertEqual(env["WORKSPACE_FILES_TARGET_ROOT"], workspace_root)
+                    self.assertEqual(env["NATIVE_HISTORY_TARGET_ROOT"], workspace_root)
+                script = REGISTER["native_history_script"](self.config, side)
+                self.assertTrue(script["immutable"])
+                self.assertIn("class DeepSeekHistory", script["data"]["history.py"])
+                self.assertIn("system-backup-trial-deepseek-history.mjs", script["data"])
 
 
 if __name__ == "__main__":

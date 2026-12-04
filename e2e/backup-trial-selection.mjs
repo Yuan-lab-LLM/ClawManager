@@ -4,6 +4,11 @@ const keys = (value, required, optional = []) => value && typeof value === 'obje
   required.every(key => Object.hasOwn(value, key)) && Object.keys(value).every(key => required.includes(key) || optional.includes(key));
 const validSession = value => typeof value === 'string' && value.length > 0 && value.trim() === value &&
   Buffer.byteLength(value) <= 256 && !/[\x00-\x1f\x7f]/.test(value);
+const nativeSession = new Map([
+  ['opencode', /^ses_[A-Za-z0-9_-]{1,252}$/],
+  ['openclaw', /^[a-z0-9][a-z0-9_-]{0,63}:[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/],
+  ['deepseek-harness', /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/],
+]);
 const validDirectory = value => typeof value === 'string' && Buffer.byteLength(value) <= 240 &&
   value !== 'home' && !/[\\:\x00\r\n]/.test(value) && value.split('/').every(part => part && !part.startsWith('.'));
 
@@ -14,7 +19,7 @@ function requireSelection(condition) {
 export function validateSelection(input, profile) {
   requireSelection(keys(input, ['selection', 'expected_counts']));
   const selection = input.selection;
-  requireSelection(keys(selection, ['mode', 'user_ids', 'instances'], ['hermes_sessions', 'workspace_directory']) &&
+  requireSelection(keys(selection, ['mode', 'user_ids', 'instances'], ['hermes_sessions', 'native_sessions', 'workspace_directory']) &&
     selection.mode === 'selected' && Array.isArray(selection.user_ids) && Array.isArray(selection.instances) &&
     selection.user_ids.length <= 256 && selection.instances.length <= 256 &&
     selection.user_ids.length + selection.instances.length > 0 && selection.user_ids.every(id) &&
@@ -24,11 +29,20 @@ export function validateSelection(input, profile) {
   const checkBinding = (choice, registered) => registered?.instance_id === choice.instance_id &&
     registered.user_id === choice.user_id && selection.instances.some(instance =>
       instance.id === choice.instance_id && instance.user_id === choice.user_id);
-  if (Object.hasOwn(selection, 'hermes_sessions')) {
-    const choice = selection.hermes_sessions;
-    requireSelection(keys(choice, ['user_id', 'instance_id', 'session_ids']) && checkBinding(choice, profile.source.hermes_history) &&
+  const hermes = Object.hasOwn(selection, 'hermes_sessions');
+  const native = Object.hasOwn(selection, 'native_sessions');
+  requireSelection(!(hermes && native));
+  if (hermes || native) {
+    const choice = native ? selection.native_sessions : selection.hermes_sessions;
+    const registered = native ? profile.source.native_history : profile.source.hermes_history;
+    requireSelection(keys(choice, ['user_id', 'instance_id', 'session_ids', ...(native ? ['runtime'] : [])]) &&
+      checkBinding(choice, registered) &&
       Array.isArray(choice.session_ids) && choice.session_ids.length > 0 && choice.session_ids.length <= 64 &&
       choice.session_ids.every(validSession) && new Set(choice.session_ids).size === choice.session_ids.length);
+    if (native) {
+      const selector = nativeSession.get(choice.runtime);
+      requireSelection(choice.runtime === registered.runtime && selector && choice.session_ids.every(id => selector.test(id)));
+    }
   }
   if (Object.hasOwn(selection, 'workspace_directory')) {
     const choice = selection.workspace_directory;
@@ -72,10 +86,11 @@ export async function chooseBackupSelection(panel, selection, profile, timeout) 
     const control = await findOnPage(choice, instances.getByRole('button', { name: /^(更多实例|More instances)$/ }), busy, timeout);
     await control.check({ timeout });
   }
-  if (selection.hermes_sessions) {
-    const history = scope.locator('[aria-labelledby="trial-hermes-sessions"]');
+  const historySelection = selection.native_sessions ?? selection.hermes_sessions;
+  if (historySelection) {
+    const history = scope.locator('[aria-labelledby="trial-history-sessions"]');
     await history.waitFor({ timeout });
-    for (const session of selection.hermes_sessions.session_ids) {
+    for (const session of historySelection.session_ids) {
       const choice = history.getByRole('checkbox', { name: new RegExp(`(?:^| )${escaped(session)}$`) });
       const control = await findOnPage(choice, history.getByRole('button', { name: /^(更多会话|More sessions)$/ }),
         history.getByText(/^(正在读取会话…|Loading sessions…)$/), timeout);

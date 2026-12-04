@@ -82,6 +82,17 @@ func selectedRuntime(snapshot domain.Snapshot, selection workspaceSelection) str
 	return ""
 }
 
+func selectedWorkspaceRuntime(snapshot domain.Snapshot, selection workspaceSelection, pro *nativeHistorySourceBinding) string {
+	if pro == nil {
+		return selectedRuntime(snapshot, selection)
+	}
+	if selection.valid() && strings.HasPrefix(selection.RelativeDir, "home/") &&
+		nativeHistoryOwner(snapshot, selection.UserID, selection.InstanceID, pro.Runtime, pro) {
+		return pro.Runtime
+	}
+	return ""
+}
+
 func validWorkspaceSelection(name string) bool {
 	if name == "" || name == "home" || len(name) > 240 || !utf8.ValidString(name) ||
 		path.IsAbs(name) || path.Clean(name) != name || strings.ContainsAny(name, "\\:\x00\r\n") {

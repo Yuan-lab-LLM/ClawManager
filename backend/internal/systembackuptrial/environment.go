@@ -25,30 +25,33 @@ var trialImage = regexp.MustCompile(`^[a-z0-9][a-z0-9./:_-]{0,254}@sha256:[a-f0-
 var trialJobUID = regexp.MustCompile(`^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$`)
 
 type trialEnvironment struct {
-	Revision string         `json:"revision"`
-	Side     string         `json:"side"`
-	Source   trialPlacement `json:"source"`
-	Target   trialPlacement `json:"target"`
-	Job      *trialJob      `json:"prepare_job,omitempty"`
+	Revision string                   `json:"revision"`
+	Side     string                   `json:"side"`
+	Source   trialPlacement           `json:"source"`
+	Target   trialPlacement           `json:"target"`
+	Job      *trialJob                `json:"prepare_job,omitempty"`
+	Contents []trialInstancePlacement `json:"instance_contents,omitempty"`
 }
 
 type trialPlacement struct {
-	Cluster               string                `json:"cluster"`
-	Namespace             string                `json:"namespace"`
-	Image                 string                `json:"image"`
-	ServiceAccount        string                `json:"service_account"`
-	ArtifactClaim         string                `json:"artifact_claim"`
-	ArtifactStorageClass  string                `json:"artifact_storage_class,omitempty"`
-	WorkspaceClaim        string                `json:"workspace_claim,omitempty"`
-	WorkspaceStorageClass string                `json:"workspace_storage_class,omitempty"`
-	InstanceStorageClass  string                `json:"instance_storage_class,omitempty"`
-	KeySecret             string                `json:"key_secret"`
-	SourceReadSecret      string                `json:"source_read_secret,omitempty"`
-	RestoreWriteSecret    string                `json:"restore_write_secret,omitempty"`
-	RestoreReadSecret     string                `json:"restore_read_secret,omitempty"`
-	RuntimeSecret         string                `json:"runtime_secret,omitempty"`
-	HermesHistory         *trialHermesPlacement `json:"hermes_history,omitempty"`
-	WorkspaceFiles        *workspaceSource      `json:"workspace_files,omitempty"`
+	Cluster               string                  `json:"cluster"`
+	Namespace             string                  `json:"namespace"`
+	Image                 string                  `json:"image"`
+	ServiceAccount        string                  `json:"service_account"`
+	ArtifactClaim         string                  `json:"artifact_claim"`
+	ArtifactStorageClass  string                  `json:"artifact_storage_class,omitempty"`
+	WorkspaceClaim        string                  `json:"workspace_claim,omitempty"`
+	WorkspaceStorageClass string                  `json:"workspace_storage_class,omitempty"`
+	InstanceStorageClass  string                  `json:"instance_storage_class,omitempty"`
+	KeySecret             string                  `json:"key_secret"`
+	SourceReadSecret      string                  `json:"source_read_secret,omitempty"`
+	RestoreWriteSecret    string                  `json:"restore_write_secret,omitempty"`
+	RestoreReadSecret     string                  `json:"restore_read_secret,omitempty"`
+	RuntimeSecret         string                  `json:"runtime_secret,omitempty"`
+	RuntimeActivation     *trialRuntimeDeployment `json:"runtime_activation,omitempty"`
+	HermesHistory         *trialHermesPlacement   `json:"hermes_history,omitempty"`
+	NativeHistory         *trialNativePlacement   `json:"native_history,omitempty"`
+	WorkspaceFiles        *workspaceSource        `json:"workspace_files,omitempty"`
 }
 
 type trialHermesPlacement struct {
@@ -56,6 +59,14 @@ type trialHermesPlacement struct {
 	Image           string `json:"image"`
 	ScriptConfigMap string `json:"script_configmap"`
 	RunAsUser       int    `json:"run_as_user"`
+	ProSourceClaim  string `json:"pro_source_claim,omitempty"`
+}
+
+type trialNativePlacement struct {
+	Runtime           string `json:"runtime"`
+	SourceProjectRoot string `json:"source_project_root"`
+	TargetProjectRoot string `json:"target_project_root"`
+	trialHermesPlacement
 }
 
 type trialJob struct {
@@ -94,12 +105,24 @@ func (p trialPlacement) valid() bool {
 }
 
 func (p trialPlacement) validHermesSource() bool {
-	h := p.HermesHistory
-	return h == nil || (p.WorkspaceClaim != "" && p.WorkspaceClaim != p.ArtifactClaim && h.UserID > 0 && h.InstanceID > 0 &&
-		h.RunAsUser > 0 && trialImage.MatchString(h.Image) && len(validation.IsDNS1123Subdomain(h.ScriptConfigMap)) == 0)
+	return p.HermesHistory == nil || p.validHistorySource(*p.HermesHistory)
+}
+
+func (p trialPlacement) validNativeSource() bool {
+	h := p.NativeHistory
+	return h == nil || (p.HermesHistory == nil && supportedNativeHistory(h.Runtime) && p.validHistorySource(h.trialHermesPlacement) &&
+		validNativeProjectRoot(h.SourceProjectRoot) && validNativeProjectRoot(h.TargetProjectRoot))
+}
+
+func (p trialPlacement) validHistorySource(h trialHermesPlacement) bool {
+	return p.WorkspaceClaim != "" && p.WorkspaceClaim != p.ArtifactClaim && h.UserID > 0 && h.InstanceID > 0 &&
+		h.RunAsUser > 0 && trialImage.MatchString(h.Image) && len(validation.IsDNS1123Subdomain(h.ScriptConfigMap)) == 0
 }
 
 func (s *Service) environmentProfile() (trialEnvironment, error) {
+	if s.instanceProfile != nil {
+		return *s.instanceProfile, nil
+	}
 	var p trialEnvironment
 	raw, err := readSetting(s.value("ENVIRONMENT_PROFILE_FILE"), 16<<10)
 	if err != nil {
@@ -109,12 +132,15 @@ func (s *Service) environmentProfile() (trialEnvironment, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&p) != nil || decoder.Decode(new(any)) != io.EOF || !p.Source.valid() || !p.Target.valid() ||
-		!p.Source.validHermesSource() || p.Target.HermesHistory != nil ||
+		!p.Source.validHermesSource() || !p.Source.validNativeSource() || p.Target.HermesHistory != nil || p.Target.NativeHistory != nil ||
+		!p.validProWorkspace() || !p.validInstancePlacements() ||
+		(p.Source.NativeHistory != nil && (p.Target.WorkspaceClaim == "" || p.Target.WorkspaceClaim == p.Target.ArtifactClaim)) ||
 		p.Target.WorkspaceFiles != nil || (p.Source.WorkspaceFiles != nil && !p.Source.WorkspaceFiles.valid(p.Source)) ||
 		len(validation.IsDNS1123Label(p.Revision)) != 0 || (p.Side != "source" && p.Side != "target") ||
 		!strings.HasPrefix(p.Target.Namespace, "cm-drill-") ||
 		(p.Source.Cluster == p.Target.Cluster && p.Source.Namespace == p.Target.Namespace) ||
 		p.Source.SourceReadSecret == "" || p.Source.RestoreReadSecret != "" || p.Source.RestoreWriteSecret != "" || p.Source.RuntimeSecret != "" ||
+		p.Source.RuntimeActivation != nil || !p.Target.validRuntimeActivation() ||
 		p.Target.SourceReadSecret != "" || p.Target.RestoreReadSecret == "" || p.Target.RestoreWriteSecret == "" ||
 		p.Target.RestoreReadSecret == p.Target.RestoreWriteSecret || p.Target.InstanceStorageClass == "" ||
 		p.Target.RuntimeSecret == p.Target.RestoreWriteSecret || p.Target.RuntimeSecret == p.Target.RestoreReadSecret {
@@ -136,6 +162,18 @@ type environmentJobs interface {
 }
 
 func inClusterEnvironmentJobs(namespace string) (environmentJobs, error) {
+	config, err := inClusterEnvironmentConfig(namespace)
+	if err != nil {
+		return nil, err
+	}
+	client, err := batchclient.NewForConfig(config)
+	if err != nil {
+		return nil, err
+	}
+	return client.Jobs(namespace), nil
+}
+
+func inClusterEnvironmentConfig(namespace string) (*rest.Config, error) {
 	local, err := readSetting("/var/run/secrets/kubernetes.io/serviceaccount/namespace", 128)
 	if err != nil || strings.TrimSpace(string(local)) != namespace {
 		return nil, errConfig
@@ -145,11 +183,7 @@ func inClusterEnvironmentJobs(namespace string) (environmentJobs, error) {
 		return nil, err
 	}
 	config.Timeout = 5 * time.Second
-	client, err := batchclient.NewForConfig(config)
-	if err != nil {
-		return nil, err
-	}
-	return client.Jobs(namespace), nil
+	return config, nil
 }
 
 func (p trialEnvironment) jobState(job *batch.Job) string {

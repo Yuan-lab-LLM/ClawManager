@@ -187,17 +187,24 @@ func CheckTrialRestoreSchema(ctx context.Context, reader *sql.DB) error {
 }
 
 func CaptureTrial(ctx context.Context, db *sql.DB, limits Limits, database, uuid string) (Snapshot, error) {
-	snapshot, err := captureTrial(ctx, db, limits, database, uuid, trialPredicates)
+	snapshot, err := captureTrial(ctx, db, limits, database, uuid, trialPredicates, nil)
 	if err != nil {
 		return Snapshot{}, err
 	}
 	return snapshot, ValidateTrial(snapshot)
 }
 
-func captureTrial(ctx context.Context, db *sql.DB, limits Limits, database, uuid string, predicates map[string]capturePredicate) (Snapshot, error) {
+func captureTrial(ctx context.Context, db *sql.DB, limits Limits, database, uuid string, predicates map[string]capturePredicate, claims []TrialInstancePVC) (Snapshot, error) {
 	return captureRows(ctx, db, limits, func(conn *sql.Conn) error {
 		return trialSourceSession(ctx, conn, database, uuid)
-	}, trialCatalog, predicates)
+	}, func(ctx context.Context, q queryer, check func() error) ([]Table, error) {
+		for _, pvc := range claims {
+			if err := checkTrialProClaim(ctx, sourceGuardedQuery{q, check}, pvc); err != nil {
+				return nil, err
+			}
+		}
+		return trialCatalog(ctx, q, check)
+	}, predicates)
 }
 
 func ValidateTrial(s Snapshot) error {

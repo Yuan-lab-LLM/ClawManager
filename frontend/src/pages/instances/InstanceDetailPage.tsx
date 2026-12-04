@@ -1,5 +1,5 @@
 import { isAxiosError } from "axios";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { forgetInstance, readInstanceTarget, rememberLastInstance } from "../../lib/instanceNavigation";
 import { allowBrowserInstance } from "../../lib/browserOrigin";
 import React, {
@@ -51,6 +51,8 @@ import { useInstanceStatusWebSocket } from "../../hooks/useWebSocket";
 import type { InstanceStatusUpdate } from "../../hooks/useWebSocket";
 import { instanceWorkbenchService, workbenchPreviewError } from "../../services/instanceWorkbenchService";
 import { instanceService } from "../../services/instanceService";
+import { canOpenRestoredSessionDirectly, getTrialRuntimeResult } from "../../services/trialRuntimeResult";
+import TrialRestoredSessionLocation from "../../components/TrialRestoredSessionLocation";
 import {
   type ExternalAccessExpirationMode,
   type ExternalAccessExpirationPreset,
@@ -419,6 +421,18 @@ const InstanceDetailPage: React.FC = () => {
     null,
   );
   const workbenchUserId = useAuthStore((auth) => auth.isAuthenticated ? auth.user?.id : undefined);
+  const query = new URLSearchParams(location.search);
+  const restoredSessionId = query.get("restoredSession");
+  const restoredWorkspaceRequested = query.get("restoredWorkspace") === "1";
+  const trialResult = useQuery({
+    queryKey: ["trial-runtime-result", workbenchUserId],
+    queryFn: ({ signal }) => getTrialRuntimeResult(signal),
+    enabled: !!workbenchUserId && (!!restoredSessionId || restoredWorkspaceRequested),
+    retry: false,
+  });
+  const restoredInstance = trialResult.data?.instances.find((item) => item.instance_id === instanceId);
+  const restoredSession = restoredSessionId ? restoredInstance?.sessions?.find((item) => item.id === restoredSessionId) : undefined;
+  const restoredWorkspacePath = restoredWorkspaceRequested ? restoredInstance?.workspace_path : undefined;
   const workbenchScope = workbenchViewKey(workbenchUserId, instanceId);
   const activeWorkbenchScope = useRef(workbenchScope);
   activeWorkbenchScope.current = workbenchScope;
@@ -446,6 +460,12 @@ const InstanceDetailPage: React.FC = () => {
       writeWorkbenchView(workbenchScope, { state: next, visible: workspaceVisibilityRef.current[workbenchScope] ?? restoredWorkbench.visible });
     }
   }, [instanceId, workbenchScope, restoredWorkbench]);
+  useEffect(() => {
+    if (!restoredWorkspacePath) return;
+    setWorkspaceVisible(true);
+    onWorkbenchEvent({ type: "panel", panel: "files" });
+    onWorkbenchEvent({ type: "files.patch", patch: { currentPath: restoredWorkspacePath } });
+  }, [onWorkbenchEvent, restoredWorkspacePath, setWorkspaceVisible]);
 
   const nativePreviewInstanceId = instance?.id;
   const nativePreviewGeneration = instance?.runtime_generation ?? 0;
@@ -1430,6 +1450,7 @@ const InstanceDetailPage: React.FC = () => {
       >
         <div ref={liteHeaderRef} className="flex shrink-0 flex-col gap-2">
           {renderActionMessage()}
+          {renderRestoredSessionLocation()}
         </div>
         <section
           style={
@@ -1455,6 +1476,8 @@ const InstanceDetailPage: React.FC = () => {
               instanceName={instance.name}
               instanceType={instance.type}
               instanceMode={instance.instance_mode}
+              restoredSessionId={restoredSession?.id}
+              restoredNativePath={restoredSession?.native_path}
               availability={availability}
               unavailableContent={sleepingContent}
               reloadToken={serviceFrameReloadToken}
@@ -1472,6 +1495,7 @@ const InstanceDetailPage: React.FC = () => {
                 runtimeGeneration={instance.runtime_generation ?? 0}
                 isRunning={instance.status === "running"}
                 visible={workspaceVisible}
+                initialPath={restoredWorkspacePath}
               />
             </div>
           ) : null} />
@@ -1540,9 +1564,20 @@ const InstanceDetailPage: React.FC = () => {
       </div>
     ) : null;
 
+  const renderRestoredSessionLocation = () => {
+    if (!restoredInstance || !restoredSession || canOpenRestoredSessionDirectly(restoredInstance, restoredSession)) return null;
+    const project = restoredSession.project_path;
+    const selectProject = instance.type === 'opencode' && instance.instance_mode === 'pro' && availability === 'available' &&
+      project && /^\/config\/workspace(?:\/|$)/.test(project)
+      ? () => void handleSelectOpenCodeProject(project.slice('/config/'.length)) : undefined;
+    return <TrialRestoredSessionLocation key={instance.id + ':' + restoredSession.id} session={restoredSession}
+      zh={locale.startsWith('zh')} onSelectProject={selectProject} selecting={actionLoading !== null} />;
+  };
+
   const renderProWorkspace = () => (
     <div className="flex flex-col gap-4">
       {renderActionMessage()}
+      {renderRestoredSessionLocation()}
       <section
         data-layout="pro-desktop-workspace"
         className="min-w-0 h-[clamp(520px,calc(100vh-10rem),760px)]"
@@ -1577,7 +1612,7 @@ const InstanceDetailPage: React.FC = () => {
               runtimeGeneration={instance.runtime_generation ?? 0}
               isRunning={instance.status === "running"}
               visible={workspaceVisible}
-              initialPath="/config"
+              initialPath={restoredWorkspacePath ?? "/config"}
               onSelectDirectory={instance.type === "opencode" && instance.instance_mode === "pro" ? handleSelectOpenCodeProject : undefined}
               selectingDirectory={actionLoading !== null}
             />

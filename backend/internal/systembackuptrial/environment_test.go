@@ -3,6 +3,7 @@ package systembackuptrial
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	domain "clawreef/internal/systembackuptrial/records"
 	"clawreef/internal/utils"
 	"github.com/gin-gonic/gin"
 	batch "k8s.io/api/batch/v1"
@@ -83,6 +85,177 @@ func TestTrialEnvironmentRejectsInvalidRegistration(t *testing.T) {
 				t.Fatalf("invalid registration was exposed or allowed: %+v", state)
 			}
 		})
+	}
+}
+
+func TestTrialProRequiresRegisteredTargetAndMountedVolume(t *testing.T) {
+	for _, runtime := range []string{"hermes", "opencode", "openclaw", "deepseek-harness"} {
+		t.Run(runtime, func(t *testing.T) { checkTrialProVolume(t, runtime) })
+	}
+}
+
+func checkTrialProVolume(t *testing.T, runtime string) {
+	t.Helper()
+	service, profile, file := trialEnvironmentFixture(t)
+	profile.Source.WorkspaceClaim = "pro-snapshot"
+	registration := trialHermesPlacement{
+		historySourceBinding: historySourceBinding{UserID: 1, InstanceID: 7},
+		Image:                profile.Source.Image, ScriptConfigMap: runtime + "-pro-v1", RunAsUser: 1000, ProSourceClaim: "original-pro-claim",
+	}
+	if runtime == "hermes" {
+		profile.Source.HermesHistory = &registration
+	} else {
+		profile.Source.NativeHistory = &trialNativePlacement{Runtime: runtime, SourceProjectRoot: "/config/workspace/source",
+			TargetProjectRoot: "/config/workspace/target", trialHermesPlacement: registration}
+	}
+	profile.Source.WorkspaceFiles = &workspaceSource{UserID: 1, InstanceID: 7, Runtime: runtime, RelativeRoot: "home/workspace"}
+	profile.Target.Namespace = "cm-drill-target-user-1"
+	profile.Target.WorkspaceStorageClass = profile.Target.InstanceStorageClass
+	raw, err := json.Marshal(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	binding := registration.historySourceBinding
+	pro := nativeHistorySourceBinding{Runtime: runtime, historySourceBinding: binding}
+	workspaceRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(workspaceRoot, pro.workspaceHome()), 0700); err != nil {
+		t.Fatal(err)
+	}
+	settings := map[string]string{
+		"RESTORE_NAMESPACE":           profile.Target.Namespace,
+		"WORKSPACE_FILES_TARGET_ROOT": workspaceRoot,
+	}
+	configured := New(func(name string) string {
+		if value, found := settings[strings.TrimPrefix(name, "SYSTEM_BACKUP_TRIAL_")]; found {
+			return value
+		}
+		return service.env(name)
+	})
+	if _, err := configured.environmentProfile(); err != nil {
+		t.Fatal(err)
+	}
+	var archive manifest
+	if runtime == "hermes" {
+		archive.Hermes = &historyManifest{UserID: binding.UserID, InstanceID: binding.InstanceID}
+	} else {
+		archive.Workspace = &workspaceManifest{Runtime: runtime, workspaceSelection: workspaceSelection{
+			UserID: binding.UserID, InstanceID: binding.InstanceID, RelativeDir: "home/workspace",
+		}}
+	}
+	if _, err := configured.proRestorePVC(archive); !errors.Is(err, domain.ErrIsolation) {
+		t.Fatalf("Lite archive routed into a Pro profile: %v", err)
+	}
+	if runtime == "hermes" {
+		archive.HermesPro = &binding
+	} else {
+		archive.NativePro = &pro
+	}
+	if _, err := configured.proRestorePVC(archive); !errors.Is(err, errWorkspaceFiles) {
+		t.Fatalf("ordinary directory accepted in place of target PVC: %v", err)
+	}
+	mounted := os.Getenv("CLAWMANAGER_PRO_TRIAL_TARGET_MOUNT")
+	if mounted != "" {
+		settings["WORKSPACE_FILES_TARGET_ROOT"] = mounted
+		pvc, err := configured.proRestorePVC(archive)
+		if err != nil || pvc == nil || *pvc != pro.instancePVC(profile.Target.WorkspaceClaim) {
+			t.Fatalf("registered claim not selected from mounted target: %+v, %v", pvc, err)
+		}
+	}
+	unrelated := pro
+	unrelated.InstanceID++
+	if runtime == "hermes" {
+		archive.HermesPro = &unrelated.historySourceBinding
+	} else {
+		archive.NativePro = &unrelated
+	}
+	if _, err := configured.proRestorePVC(archive); !errors.Is(err, domain.ErrIsolation) {
+		t.Fatalf("unrelated Pro instance accepted by profile: %v", err)
+	}
+	if source := os.Getenv("CLAWMANAGER_WORKSPACE_TRIAL_SOURCE_MOUNT"); source != "" && mounted != "" {
+		profile.Side = "source"
+		data, err := json.Marshal(profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		settings["WORKSPACE_FILES_SELECTION_ROOT"] = source
+		checkProWorkspaceRoundTrip(t, configured, pro)
+	}
+}
+
+func checkProWorkspaceRoundTrip(t *testing.T, service *Service, binding nativeHistorySourceBinding) {
+	t.Helper()
+	ctx := context.Background()
+	selection := workspaceSelection{UserID: binding.UserID, InstanceID: binding.InstanceID, RelativeDir: "home/workspace/sub/nested/selection"}
+	archive, files, err := service.captureRegisteredWorkspace(ctx, proHistorySQLFixture(binding.Runtime), selection, &binding)
+	if err != nil || files == nil || files.workspaceSelection != selection {
+		t.Fatalf("Pro workspace capture: %+v, %v", files, err)
+	}
+	root, err := service.openWorkspaceTarget()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := checkWorkspaceDestination(ctx, root, *files, archive); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreWorkspaceFiles(ctx, root, *files, archive); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyWorkspaceFiles(ctx, root, *files, archive); err != nil {
+		t.Fatal(err)
+	}
+	content, err := root.ReadFile(files.location() + "/uploads/input.txt")
+	if err != nil || string(content) != "selected workspace bytes" {
+		t.Fatalf("Pro workspace file differs: %v", err)
+	}
+	if _, err := root.Stat(binding.workspaceHome() + "/workspace/sub/nested/sibling.txt"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("an unselected file reached the Pro volume")
+	}
+}
+
+func TestTrialEnvironmentBindsOpenCodeProjectRoots(t *testing.T) {
+	service, profile, file := trialEnvironmentFixture(t)
+	profile.Source.WorkspaceClaim = "source-workspace"
+	profile.Source.NativeHistory = &trialNativePlacement{
+		Runtime: "opencode", SourceProjectRoot: "/source/projects", TargetProjectRoot: "/target/projects",
+		trialHermesPlacement: trialHermesPlacement{
+			historySourceBinding: historySourceBinding{UserID: 1, InstanceID: 7},
+			Image:                profile.Source.Image, ScriptConfigMap: "opencode-history-v1", RunAsUser: 200007,
+		},
+	}
+	write := func(value trialEnvironment) {
+		t.Helper()
+		raw, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(profile)
+	registered, err := service.environmentProfile()
+	if err != nil || registered.Source.NativeHistory == nil || *registered.Source.NativeHistory != *profile.Source.NativeHistory {
+		t.Fatalf("OpenCode registration was not read back: %v", err)
+	}
+	for _, root := range []string{"", "/", "/target/../other", "/target/p\tq", "/" + strings.Repeat("a", 480)} {
+		profile.Source.NativeHistory.TargetProjectRoot = root
+		write(profile)
+		if _, err := service.environmentProfile(); err == nil {
+			t.Fatalf("invalid OpenCode target project was accepted: %q", root)
+		}
+	}
+	profile.Source.NativeHistory.TargetProjectRoot = "/target/projects"
+	profile.Target.WorkspaceClaim = profile.Target.ArtifactClaim
+	write(profile)
+	if _, err := service.environmentProfile(); err == nil {
+		t.Fatal("OpenCode restore was allowed to reuse the artifact claim")
 	}
 }
 

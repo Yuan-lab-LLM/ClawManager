@@ -36,7 +36,7 @@ type historyManifest struct {
 	historyReceipt
 }
 
-func describeHistory(payload []byte, snapshot domain.Snapshot) (historyManifest, error) {
+func describeHistory(payload []byte, snapshot domain.Snapshot, pro *historySourceBinding) (historyManifest, error) {
 	var input struct {
 		Format     string `json:"format"`
 		UserID     int    `json:"user_id"`
@@ -57,7 +57,7 @@ func describeHistory(payload []byte, snapshot domain.Snapshot) (historyManifest,
 	if _, err := hex.DecodeString(input.Digest); err != nil {
 		return historyManifest{}, errHistory
 	}
-	if !historyBelongsToInstance(snapshot, input.UserID, input.InstanceID) {
+	if !hermesHistoryOwner(snapshot, input.UserID, input.InstanceID, pro) {
 		return historyManifest{}, errHistory
 	}
 	seen := make(map[string]bool, len(input.Sessions))
@@ -82,13 +82,27 @@ func describeHistory(payload []byte, snapshot domain.Snapshot) (historyManifest,
 }
 
 func historyBelongsToInstance(snapshot domain.Snapshot, userID, instanceID int) bool {
+	return historyBelongsToRuntime(snapshot, userID, instanceID, "hermes")
+}
+
+func hermesHistoryOwner(snapshot domain.Snapshot, userID, instanceID int, pro *historySourceBinding) bool {
+	if pro == nil {
+		return historyBelongsToInstance(snapshot, userID, instanceID)
+	}
+	return pro.matches(userID, instanceID) && domain.HasTrialProInstance(snapshot, pro.instanceChoice(), "hermes")
+}
+
+func historyBelongsToRuntime(snapshot domain.Snapshot, userID, instanceID int, runtime string) bool {
+	if userID <= 0 || instanceID <= 0 {
+		return false
+	}
 	for _, table := range snapshot.Tables {
 		if table.Name != "instances" {
 			continue
 		}
 		for _, row := range table.Rows {
 			if row["id"].String() == strconv.Itoa(instanceID) {
-				return row["user_id"].String() == strconv.Itoa(userID) && row["type"].String() == "hermes" &&
+				return row["user_id"].String() == strconv.Itoa(userID) && row["type"].String() == runtime &&
 					row["instance_mode"].String() == "lite" && row["runtime_type"].String() == "gateway"
 			}
 		}
@@ -97,19 +111,57 @@ func historyBelongsToInstance(snapshot domain.Snapshot, userID, instanceID int) 
 }
 
 type historyTarget struct {
-	socket string
-	root   string
+	socket      string
+	root        string
+	native      bool
+	projectRoot string
 }
 
 func (s *Service) historyTarget() (historyTarget, error) {
-	target := historyTarget{socket: s.value("HERMES_HISTORY_SOCKET"), root: s.value("HERMES_HISTORY_TARGET_ROOT")}
-	if !filepath.IsAbs(target.socket) || !filepath.IsAbs(target.root) || filepath.Clean(target.root) != target.root {
-		return historyTarget{}, errHistory
+	return s.historyTargetFor("hermes")
+}
+
+func (s *Service) historyTargetFor(runtime string) (historyTarget, error) {
+	var target historyTarget
+	var failure error
+	switch runtime {
+	case "hermes":
+		target = historyTarget{socket: s.value("HERMES_HISTORY_SOCKET"), root: s.value("HERMES_HISTORY_TARGET_ROOT")}
+		failure = errHistory
+	case "opencode", "openclaw", "deepseek-harness":
+		target = historyTarget{socket: s.value("NATIVE_HISTORY_TARGET_SOCKET"), root: s.value("NATIVE_HISTORY_TARGET_ROOT"), native: true}
+		failure = errNativeHistory
+	default:
+		return historyTarget{}, errNativeHistory
+	}
+	if !filepath.IsAbs(target.socket) || filepath.Clean(target.socket) != target.socket ||
+		!filepath.IsAbs(target.root) || filepath.Clean(target.root) != target.root || filepath.Dir(target.root) == target.root {
+		return historyTarget{}, failure
 	}
 	socket, err := os.Lstat(target.socket)
 	if err != nil || socket.Mode()&os.ModeSocket == 0 {
-		return historyTarget{}, errHistory
+		return historyTarget{}, failure
 	}
+	return target, nil
+}
+
+func (s *Service) artifactHistoryTarget(m manifest) (historyTarget, error) {
+	if m.NativeHistory == nil {
+		return s.historyTarget()
+	}
+	native := m.NativeHistory
+	profile, err := s.environmentProfile()
+	if err != nil || profile.Side != "target" || profile.Source.NativeHistory == nil ||
+		profile.Source.NativeHistory.Runtime != native.Runtime ||
+		profile.Source.NativeHistory.UserID != native.UserID || profile.Source.NativeHistory.InstanceID != native.InstanceID ||
+		profile.Source.NativeHistory.SourceProjectRoot != native.SourceRoot {
+		return historyTarget{}, errNativeHistory
+	}
+	target, err := s.historyTargetFor(native.Runtime)
+	if err != nil || target.root != s.value("WORKSPACE_FILES_TARGET_ROOT") {
+		return historyTarget{}, errNativeHistory
+	}
+	target.projectRoot = profile.Source.NativeHistory.TargetProjectRoot
 	return target, nil
 }
 
@@ -144,12 +196,22 @@ func (t historyTarget) ready(ctx context.Context) error {
 	if response.StatusCode != http.StatusOK {
 		return errHistory
 	}
+	if t.native {
+		var status struct {
+			WorkspacePublication bool   `json:"workspace_publication"`
+			ProjectRoot          string `json:"project_root"`
+		}
+		output, err := io.ReadAll(io.LimitReader(response.Body, 4097))
+		if err != nil || len(output) > 4096 || json.Unmarshal(output, &status) != nil ||
+			!status.WorkspacePublication || status.ProjectRoot != t.projectRoot {
+			return errNativeHistory
+		}
+	}
 	return nil
 }
 
-// The adapter shares a private Unix socket with the application. It owns the
-// matching workspace mount and can use the Python environment from the Hermes
-// image. The request never leaves the Pod over the network.
+// The adapter shares a private Unix socket with the application and owns the
+// matching workspace mount. The request never leaves the Pod over the network.
 func (t historyTarget) run(ctx context.Context, mode string, history historyManifest, payload []byte) error {
 	if mode != "restore" && mode != "verify" && mode != "preflight" {
 		return errHistory
@@ -170,9 +232,16 @@ func (t historyTarget) run(ctx context.Context, mode string, history historyMani
 		return errHistory
 	}
 	output, err := io.ReadAll(io.LimitReader(response.Body, 4097))
-	var actual historyReceipt
-	if err != nil || len(output) > 4096 || json.Unmarshal(output, &actual) != nil || actual != history.historyReceipt {
+	var actual struct {
+		historyReceipt
+		PublishedWorkspace bool   `json:"published_workspace"`
+		ProjectRoot        string `json:"project_root"`
+	}
+	if err != nil || len(output) > 4096 || json.Unmarshal(output, &actual) != nil || actual.historyReceipt != history.historyReceipt {
 		return errHistory
+	}
+	if t.native && (actual.ProjectRoot != t.projectRoot || (mode != "preflight" && !actual.PublishedWorkspace)) {
+		return errNativeHistory
 	}
 	return nil
 }

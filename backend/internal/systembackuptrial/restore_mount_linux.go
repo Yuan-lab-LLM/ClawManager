@@ -18,3 +18,17 @@ func restoreMountReadOnly(root *os.Root) (bool, error) {
 	}
 	return stat.Flags&unix.ST_RDONLY != 0, nil
 }
+
+func writableWorkspaceMount(root *os.Root) bool {
+	dir, err := root.Open(".")
+	if err != nil {
+		return false
+	}
+	defer dir.Close()
+	var info unix.Statx_t
+	var fs unix.Statfs_t
+	fd := int(dir.Fd())
+	return unix.Statx(fd, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS, &info) == nil &&
+		info.Attributes&unix.STATX_ATTR_MOUNT_ROOT != 0 &&
+		unix.Fstatfs(fd, &fs) == nil && fs.Flags&unix.ST_RDONLY == 0
+}
