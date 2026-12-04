@@ -115,6 +115,7 @@ OpenClaw、Hermes、OpenCode、DeepSeek Harness 都属于支持范围，但具�
 - **运行时**：查看共享 Runtime Pod、容量与健康状态；维护前可排空 Pod，停止接收新分配，并由调度器替换或迁移受管 Lite 工作。
 - **设置**：配置 Runtime 默认/可用镜像，并发起受控 Lite 滚动更新。
 - **安全防护**与 **AI 网关**是独立管理工作区，都不属于资源管理页面。
+- **备份**：创建试行备份，导入交付包并恢复到登记的隔离环境。要备份多实例的历史会话和工作区，从 **选择备份内容** 进入。恢复后用备份内的账号登录隔离运行入口，按专题手册核对实例启动、历史会话和工作区文件。 [备份试行版使用手册](./backup-trial-user-guide.md)
 
 <a id="runtime-images-and-rollout"></a>
 ## 九、Runtime 镜像与 Lite 滚动更新
@@ -185,3 +186,4 @@ Skill Scanner 同时服务两个场景：用户在 Skill Hub 查看技能扫描�
 - [资源管理指南](./resource-management_cn.md)
 - [Skill Hub 使用指南](./skill-hub-guide.md)
 - [OpenCode 工作空间指南](./opencode-lite-pro-agent-development.md)
+- [备份试行版使用手册](./backup-trial-user-guide.md)

@@ -25,6 +25,8 @@ export interface InstanceServiceFrameProps {
   unavailableContent?: ReactNode;
   reloadToken?: number;
   runtimeGeneration?: number;
+  restoredSessionId?: string;
+  restoredNativePath?: string;
   onOpenWorkbenchPreview?: (address: string, isCurrent: () => boolean) => void;
   workspaceVisible?: boolean;
   onWorkspaceVisibilityChange?: (visible: boolean) => void;
@@ -77,6 +79,7 @@ function EmbeddedInstanceServiceFrame({
   unavailableContent,
   reloadToken = 0,
   runtimeGeneration = 0,
+  restoredNativePath,
   onOpenWorkbenchPreview,
   workspaceVisible,
   onWorkspaceVisibilityChange,
@@ -119,7 +122,7 @@ function EmbeddedInstanceServiceFrame({
   const requiresRuntimeCertificateTrust =
     normalizedType === "opencode" || normalizedType === "deepseek-harness";
   const {
-    frameUrl: embedUrl,
+    frameUrl: trustedFrameUrl,
     checkingCertificate,
     certificateConfirmationRequired,
     certificateOrigin,
@@ -128,6 +131,15 @@ function EmbeddedInstanceServiceFrame({
     accessEmbedUrl,
     requiresRuntimeCertificateTrust,
   );
+  let embedUrl = trustedFrameUrl;
+  if (normalizedType === 'opencode' && instanceMode === 'lite' && embedUrl && restoredNativePath &&
+      /^\/[A-Za-z0-9_-]+\/session\/ses_[A-Za-z0-9_-]+$/.test(restoredNativePath)) {
+    const launch = new URL(embedUrl, window.location.origin);
+    if (launch.origin !== window.location.origin && launch.pathname === '/') {
+      launch.pathname = restoredNativePath;
+      embedUrl = launch.href;
+    }
+  }
 
   useEffect(() => {
     let cancelled = false;

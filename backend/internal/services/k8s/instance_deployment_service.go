@@ -301,7 +301,7 @@ func BuildInstanceDeployment(client *Client, config PodConfig, replicas int32) *
 	labels := map[string]string{
 		"app":           "clawreef",
 		"instance-id":   fmt.Sprintf("%d", config.InstanceID),
-		"instance-name": config.InstanceName,
+		"instance-name": InstanceNameLabelValue(config.InstanceName),
 		"user-id":       fmt.Sprintf("%d", config.UserID),
 		"instance-type": config.Type,
 		"runtime-type":  runtimeType,
