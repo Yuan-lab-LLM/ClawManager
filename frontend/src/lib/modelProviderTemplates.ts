@@ -155,7 +155,7 @@ export const BUILTIN_PROVIDER_TEMPLATES: ProviderTemplate[] = [
     baseUrl: 'https://api.minimax.io/v1',
     requiresApiKey: true,
     keywords: ['minimax', 'abab'],
-    suggestedModels: ['MiniMax-M3.1-Flash', 'MiniMax-M3'],
+    suggestedModels: ['MiniMax-M3.1-Flash', 'MiniMax-M4', 'MiniMax-M3'],
   },
   {
     id: 'minimax-anthropic',
@@ -165,7 +165,7 @@ export const BUILTIN_PROVIDER_TEMPLATES: ProviderTemplate[] = [
     baseUrl: 'https://api.minimax.io/anthropic',
     requiresApiKey: true,
     keywords: ['minimax', 'abab', 'anthropic'],
-    suggestedModels: ['MiniMax-M3.1-Flash', 'MiniMax-M3'],
+    suggestedModels: ['MiniMax-M3.1-Flash', 'MiniMax-M4', 'MiniMax-M3'],
   },
   {
     id: 'minimax-cn',
@@ -175,7 +175,7 @@ export const BUILTIN_PROVIDER_TEMPLATES: ProviderTemplate[] = [
     baseUrl: 'https://api.minimaxi.com/v1',
     requiresApiKey: true,
     keywords: ['minimax', 'abab', 'china', 'cn'],
-    suggestedModels: ['MiniMax-M3.1-Flash', 'MiniMax-M3'],
+    suggestedModels: ['MiniMax-M3.1-Flash', 'MiniMax-M4', 'MiniMax-M3'],
   },
   {
     id: 'minimax-cn-anthropic',
@@ -185,7 +185,7 @@ export const BUILTIN_PROVIDER_TEMPLATES: ProviderTemplate[] = [
     baseUrl: 'https://api.minimaxi.com/anthropic',
     requiresApiKey: true,
     keywords: ['minimax', 'abab', 'china', 'cn', 'anthropic'],
-    suggestedModels: ['MiniMax-M3.1-Flash', 'MiniMax-M3'],
+    suggestedModels: ['MiniMax-M3.1-Flash', 'MiniMax-M4', 'MiniMax-M3'],
   },
   {
     id: 'ollama',
