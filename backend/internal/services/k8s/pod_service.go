@@ -172,7 +172,7 @@ func (s *PodService) CreatePod(ctx context.Context, config PodConfig) (*corev1.P
 	labels := map[string]string{
 		"app":           "clawreef",
 		"instance-id":   fmt.Sprintf("%d", config.InstanceID),
-		"instance-name": config.InstanceName,
+		"instance-name": InstanceNameLabelValue(config.InstanceName),
 		"user-id":       fmt.Sprintf("%d", config.UserID),
 		"instance-type": config.Type,
 		"runtime-type":  runtimeType,

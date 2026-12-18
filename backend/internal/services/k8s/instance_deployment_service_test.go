@@ -46,6 +46,10 @@ func TestBuildInstanceDeploymentUsesStableIdentityAndPVC(t *testing.T) {
 		t.Fatalf("selector instance-id = %q, want 42", got)
 	}
 	template := deployment.Spec.Template
+	if deployment.Labels["instance-name"] != "pro-desktop" || template.Labels["instance-name"] != "pro-desktop" {
+		t.Fatalf("instance labels must accept display names with spaces: %q %q",
+			deployment.Labels["instance-name"], template.Labels["instance-name"])
+	}
 	if got := template.Labels["runtime-type"]; got != "desktop" {
 		t.Fatalf("template runtime-type = %q, want desktop", got)
 	}

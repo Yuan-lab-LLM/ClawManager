@@ -3,8 +3,10 @@ package services
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -153,12 +155,41 @@ func (s *objectStorageService) GetObjectLimited(ctx context.Context, key string,
 	if limit <= 0 || limit == math.MaxInt64 {
 		return nil, ErrImageArtifactUnavailable
 	}
+	data, err := s.readObjectLimited(ctx, key, limit)
+	if errors.Is(err, errObjectTooLarge) {
+		return nil, ErrImageArtifactUnavailable
+	}
+	return data, err
+}
+
+var errObjectTooLarge = errors.New("object exceeds the requested read limit")
+
+// SkillBackupObjectReader uses the configured skill store without loading more
+// than the recorded archive size. The trial caller validates which keys it owns.
+func SkillBackupObjectReader(storage ObjectStorageService) func(context.Context, string, int64) ([]byte, error) {
+	service, ok := storage.(*objectStorageService)
+	if !ok {
+		return nil
+	}
+	return service.readObjectLimited
+}
+
+func (s *objectStorageService) readObjectLimited(ctx context.Context, key string, limit int64) ([]byte, error) {
+	resolved := s.resolveObjectKey(key)
+	if limit <= 0 || limit == math.MaxInt64 || !fs.ValidPath(resolved) || strings.ContainsAny(resolved, "\\:") {
+		return nil, fmt.Errorf("invalid bounded object read")
+	}
 	var reader io.ReadCloser
 	var err error
 	if s.minioClient == nil {
-		reader, err = os.Open(filepath.Join(s.localPath, filepath.FromSlash(s.resolveObjectKey(key))))
+		root, openErr := os.OpenRoot(s.localPath)
+		if openErr != nil {
+			return nil, openErr
+		}
+		defer root.Close()
+		reader, err = root.Open(resolved)
 	} else {
-		reader, err = s.minioClient.GetObject(ctx, s.bucket, s.resolveObjectKey(key), minio.GetObjectOptions{})
+		reader, err = s.minioClient.GetObject(ctx, s.bucket, resolved, minio.GetObjectOptions{})
 	}
 	if err != nil {
 		return nil, err
@@ -166,7 +197,8 @@ func (s *objectStorageService) GetObjectLimited(ctx context.Context, key string,
 	defer reader.Close()
 	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
 	if int64(len(data)) > limit {
-		return nil, ErrImageArtifactUnavailable
+		clear(data)
+		return nil, errObjectTooLarge
 	}
 	return data, err
 }

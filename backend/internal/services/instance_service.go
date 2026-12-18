@@ -1627,7 +1627,7 @@ func (s *instanceService) ensureWindowsCodexBootstrapSecret(ctx context.Context,
 	if err := s.secretService.UpsertSecret(ctx, instance.UserID, secretName, files, map[string]string{
 		"app":           "clawreef",
 		"instance-id":   fmt.Sprintf("%d", instance.ID),
-		"instance-name": instance.Name,
+		"instance-name": k8s.InstanceNameLabelValue(instance.Name),
 		"user-id":       fmt.Sprintf("%d", instance.UserID),
 		"managed-by":    "clawreef",
 		"resource-type": "codex-windows-bootstrap",
