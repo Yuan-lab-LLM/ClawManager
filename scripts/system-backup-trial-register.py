@@ -2,6 +2,7 @@
 """Render the registered trial resources and wire an observed application Deployment."""
 
 import argparse
+from datetime import datetime
 import ipaddress
 import json
 from pathlib import Path, PurePosixPath
@@ -20,6 +21,8 @@ HERMES_SOURCE_WORKSPACE = "trial-hermes-workspace"
 HERMES_SOURCE_SOCKET_DIR = "/run/clawmanager-trial/hermes-source"
 HERMES_TARGET_SOCKET_DIR = "/run/clawmanager-trial/hermes-target"
 RUNTIME_WORKSPACE_TARGET_ROOT = "/run/clawmanager-trial/workspace"
+TEAM_RUNTIME_LEASE = "clawmanager-controlplane-leader"
+TEAM_SCHEDULER_LEASE = "clawmanager-runtime-scheduler"
 SOURCE_WORKSPACE_SELECTION = "trial-app-workspace-selection"
 TRIAL_ENV = "SYSTEM_BACKUP_TRIAL_"
 PLACEHOLDER = re.compile(r"\$\{([A-Z][A-Z0-9_]*)\}")
@@ -124,14 +127,18 @@ def validate(config):
         required = PLACEMENT | accounts | {"prepare"}
         optional = OPTIONAL_PLACEMENT.copy()
         if side == "source":
-            optional.update({"hermes_history", "native_history", "workspace_files"})
+            optional.update({"hermes_history", "native_history", "workspace_files", "team_backup", "team_backups", "lite_site_snapshot_uid",
+                             "ai_gateway_backup", "skill_hub_backup", "resources_backup",
+                             "openclaw_config_backup", "site_settings_backup"})
         if side == "target":
             required.add("instance_storage_class")
-            optional.update({"runtime_secret", "runtime_activation"})
+            optional.update({"runtime_secret", "runtime_activation", "team_redis_secret", "team_manager_service", "skill_hub_claim"})
         require_fields(placement, required, optional, side)
         if not matches(placement["namespace"], LABEL) or not matches(placement["image"], IMAGE):
             raise ValueError(f"invalid namespace or unpinned image in {side}")
-        structured = {"namespace", "image", "prepare", "hermes_history", "native_history", "workspace_files", "runtime_activation"}
+        structured = {"namespace", "image", "prepare", "hermes_history", "native_history", "workspace_files",
+                      "runtime_activation", "team_backup", "team_backups", "ai_gateway_backup", "skill_hub_backup", "resources_backup",
+                      "openclaw_config_backup", "site_settings_backup", "lite_site_snapshot_uid"}
         if any(not dns_name(value) for key, value in placement.items() if key not in structured):
             raise ValueError(f"invalid resource name in {side}")
         if ("workspace_storage_class" in placement and "workspace_claim" not in placement) or placement.get("workspace_claim") == placement["artifact_claim"]:
@@ -188,6 +195,28 @@ def validate(config):
         if job["service_account"] == placement["service_account"] or len(set(outputs)) != len(outputs) or job["owner_dsn_secret"] in outputs:
             raise ValueError(f"preparation and application identities or Secrets overlap in {side}")
     source, target = config["source"], config["target"]
+    if not isinstance(source.get("ai_gateway_backup", False), bool):
+        raise ValueError("source.ai_gateway_backup must be a boolean")
+    if not isinstance(source.get("resources_backup", False), bool):
+        raise ValueError("source.resources_backup must be a boolean")
+    for extension, base in (("openclaw_config_backup", "skill_hub_backup"), ("site_settings_backup", "resources_backup")):
+        enabled = source.get(extension, False)
+        if not isinstance(enabled, bool) or (enabled and source.get(base) is not True):
+            raise ValueError(f"source.{extension} requires source.{base}")
+    skill_hub = source.get("skill_hub_backup", False)
+    if not isinstance(skill_hub, bool) or skill_hub != ("skill_hub_claim" in target):
+        raise ValueError("source.skill_hub_backup requires a dedicated target.skill_hub_claim")
+    if skill_hub and target["skill_hub_claim"] in {target["artifact_claim"], target.get("workspace_claim")}:
+        raise ValueError("target.skill_hub_claim overlaps the archive or workspace")
+    validate_team_backup(config, source, target)
+    if "lite_site_snapshot_uid" in source:
+        if (not matches(source["lite_site_snapshot_uid"], UUID) or not source.get("workspace_claim") or
+                not target.get("workspace_claim") or target.get("workspace_storage_class") != target["instance_storage_class"] or
+                not target.get("runtime_activation") or
+                "instance_contents" in config or
+                source.keys() & {"hermes_history", "native_history", "workspace_files"} or
+                any(team["snapshot_claim_uid"] != source["lite_site_snapshot_uid"] for team in registered_teams(source))):
+            raise ValueError("Lite site backup requires a shared snapshot, isolated target workspace and runtime entry registration")
     runtime, pro = pro_history_registration(source)
     if pro:
         claim = pro["pro_source_claim"]
@@ -214,6 +243,55 @@ def validate(config):
         raise ValueError("source and target namespaces must differ on the same cluster")
     if "instance_contents" in config:
         validate_instance_contents(config)
+    if skill_hub and any(entry["target_workspace_claim"] == target["skill_hub_claim"] for entry in config.get("instance_contents", [])):
+        raise ValueError("target.skill_hub_claim overlaps an instance workspace")
+
+
+def registered_teams(source):
+    if "team_backups" in source:
+        return source["team_backups"]
+    return [source["team_backup"]] if "team_backup" in source else []
+
+
+def team_owner_namespace(team, target):
+    return f'{target["namespace"]}-user-{team["user_id"]}'
+
+
+def validate_team_backup(config, source, target):
+    if "team_backups" in source:
+        teams = source["team_backups"]
+        if "team_backup" in source or not isinstance(teams, list) or not 1 <= len(teams) <= 1024:
+            raise ValueError("register 1 to 1024 Teams using a single registration format")
+    teams = registered_teams(source)
+    if not teams:
+        if {"team_redis_secret", "team_manager_service"} & target.keys():
+            raise ValueError("Team target configuration requires a registered Team")
+        return
+    for team in teams:
+        validate_team_registration(config, source, target, team)
+    if len({team["team_id"] for team in teams}) != len(teams) or len({team["snapshot_claim_uid"] for team in teams}) != 1:
+        raise ValueError("registered Teams must be distinct and use the same snapshot claim")
+
+
+def validate_team_registration(config, source, target, team):
+    require_fields(team, {"team_id", "user_id", "source_claim", "stop_operation_id", "snapshot_at", "snapshot_claim_uid"}, set(), "source Team")
+    snapshot_at = team["snapshot_at"]
+    if not isinstance(snapshot_at, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", snapshot_at):
+        raise ValueError("Team snapshot time must be RFC3339")
+    try:
+        datetime.fromisoformat(snapshot_at.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("invalid Team snapshot time") from exc
+    if (any(type(team[key]) is not int or not 0 < team[key] < 2**31 for key in ("team_id", "user_id"))
+            or not dns_name(team["source_claim"]) or not matches(team["stop_operation_id"], UUID) or not matches(team["snapshot_claim_uid"], UUID)
+            or not source.get("workspace_claim") or source["workspace_claim"] == team["source_claim"]
+            or not target.get("workspace_claim") or target.get("workspace_storage_class") != target["instance_storage_class"]
+            or not target.get("team_redis_secret") or target["team_redis_secret"] in output_secrets(target, "target")
+            or not matches(target.get("team_manager_service", "clawmanager-gateway"), LABEL)
+            or not target.get("runtime_activation")
+            or not matches(team_owner_namespace(team, target), LABEL)
+            or "instance_contents" in config or {"hermes_history", "native_history", "workspace_files"} & source.keys()):
+        raise ValueError("Team backup requires stopped Teams, separate snapshot, isolated workspace, Redis and runtime entry registration")
 
 
 def instance_placement(config, entry):
@@ -227,7 +305,7 @@ def validate_instance_contents(config):
     entries = config["instance_contents"]
     source, target = config["source"], config["target"]
     history_fields = {"hermes_history", "native_history"}
-    if (not isinstance(entries, list) or not 1 <= len(entries) <= 8 or
+    if (not isinstance(entries, list) or not 1 <= len(entries) <= 16 or
             source.keys() & (history_fields | {"workspace_files"}) or not target.get("workspace_claim")):
         raise ValueError("multiple instance contents require a shared target workspace and separate registrations")
     ids, source_claims, target_claims = set(), set(), set()
@@ -345,6 +423,48 @@ def registration_manifests(config, side):
                            roleRef={"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name},
                            subjects=[{"kind": "ServiceAccount", "name": target["service_account"], "namespace": target["namespace"]}])
         rendered += "".join("---\n" + json.dumps(obj, indent=2) + "\n" for obj in (role, binding))
+    teams = registered_teams(source)
+    if side == "target" and teams:
+        api = "rbac.authorization.k8s.io/v1"
+        buses_by_namespace = {}
+        for team in teams:
+            ns = team_owner_namespace(team, target)
+            buses_by_namespace.setdefault(ns, []).append(f'clawreef-team-{team["team_id"]}-bus')
+        name = "trial-restore-team-bus"
+        for ns, buses in buses_by_namespace.items():
+            role = resource(api, "Role", ns, name, rules=[{
+                "apiGroups": [""], "resources": ["secrets"], "resourceNames": buses, "verbs": ["get", "update"],
+            }])
+            binding = resource(api, "RoleBinding", ns, name,
+                               roleRef={"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name},
+                               subjects=[{"kind": "ServiceAccount", "name": target["service_account"], "namespace": target["namespace"]}])
+            rendered += "".join("---\n" + json.dumps(obj, indent=2) + "\n" for obj in (role, binding))
+        ns = target["namespace"]
+        name = "trial-team-runtime-leader"
+        lease_names = [TEAM_RUNTIME_LEASE, TEAM_SCHEDULER_LEASE]
+        leases = [resource("coordination.k8s.io/v1", "Lease", ns, lease) for lease in lease_names]
+        role = resource(api, "Role", ns, name, rules=[{
+            "apiGroups": ["coordination.k8s.io"], "resources": ["leases"],
+            "resourceNames": lease_names, "verbs": ["get", "update"],
+        }, {
+            "apiGroups": [""], "resources": ["endpoints"],
+            "resourceNames": [target.get("team_manager_service", "clawmanager-gateway")], "verbs": ["get"],
+        }])
+        binding = resource(api, "RoleBinding", ns, name,
+                           roleRef={"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name},
+                           subjects=[{"kind": "ServiceAccount", "name": target["service_account"], "namespace": ns}])
+        rendered += "".join("---\n" + json.dumps(obj, indent=2) + "\n" for obj in (*leases, role, binding))
+    if side == "source" and (teams or "lite_site_snapshot_uid" in source):
+        api = "rbac.authorization.k8s.io/v1"
+        ns = source["namespace"]
+        name = "trial-inspect-team-snapshot"
+        role = resource(api, "Role", ns, name, rules=[{
+            "apiGroups": [""], "resources": ["persistentvolumeclaims"], "resourceNames": [source["workspace_claim"]], "verbs": ["get"],
+        }])
+        binding = resource(api, "RoleBinding", ns, name,
+                           roleRef={"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name},
+                           subjects=[{"kind": "ServiceAccount", "name": source["service_account"], "namespace": ns}])
+        rendered += "".join("---\n" + json.dumps(obj, indent=2) + "\n" for obj in (role, binding))
     return rendered
 
 
@@ -355,6 +475,14 @@ def placeholders(config, side):
         secret = resource("v1", "Secret", local["namespace"], name, type="Opaque")
         secret["metadata"]["annotations"] = {MATERIAL_ANNOTATION: local["namespace"]}
         items.append(secret)
+    if side == "target":
+        for team in registered_teams(config["source"]):
+            team_id = str(team["team_id"])
+            ns = team_owner_namespace(team, local)
+            secret = resource("v1", "Secret", ns, f"clawreef-team-{team_id}-bus", type="Opaque")
+            secret["metadata"]["annotations"] = {MATERIAL_ANNOTATION: local["namespace"]}
+            secret["metadata"]["labels"] = {"app": "clawreef", "managed-by": "clawreef", "team-id": team_id}
+            items.append(secret)
     return {"apiVersion": "v1", "kind": "List", "items": items}
 
 
@@ -501,6 +629,22 @@ def app_materials(config, side, source_workspace=None, artifact_import=False, ta
                 "subPath": subpath,
             })
             settings["WORKSPACE_FILES_SELECTION_ROOT"] = APP_MATERIALS + "/workspace-selection"
+        if "lite_site_snapshot_uid" in local:
+            attach("trial-lite-source", "lite-source", {"persistentVolumeClaim": {
+                "claimName": local["workspace_claim"], "readOnly": True,
+            }})
+            settings["LITE_SITE_SOURCE_ROOT"] = APP_MATERIALS + "/lite-source"
+        teams = registered_teams(local)
+        if teams:
+            volumes.append({"name": "trial-team-source", "persistentVolumeClaim": {
+                "claimName": local["workspace_claim"], "readOnly": True,
+            }})
+            root = APP_MATERIALS + "/team-source"
+            settings["TEAM_WORKSPACE_SOURCE_ROOT"] = root
+            for team in teams:
+                mount_path = f'{root}/{team["team_id"]}' if "team_backups" in local else root
+                mounts.append({"name": "trial-team-source", "mountPath": mount_path,
+                               "subPath": f'teams/user-{team["user_id"]}/team-{team["team_id"]}-shared', "readOnly": True})
     else:
         settings.update(
             RESTORE_UUID=preparation["server_uuid"], RESTORE_ISOLATED="true",
@@ -512,11 +656,21 @@ def app_materials(config, side, source_workspace=None, artifact_import=False, ta
             attach("trial-app-workspace", "workspace", {
                 "persistentVolumeClaim": {"claimName": local["workspace_claim"]},
             }, read_only=False)
-            workspace_root = RUNTIME_WORKSPACE_TARGET_ROOT if config.get("instance_contents") else target_workspace_root(config["source"])
+            full_workspace = config.get("instance_contents") or registered_teams(config["source"]) or "lite_site_snapshot_uid" in config["source"]
+            workspace_root = RUNTIME_WORKSPACE_TARGET_ROOT if full_workspace else target_workspace_root(config["source"])
             mounts[-1]["mountPath"] = workspace_root + "/" + target_pro_home if target_pro_home else workspace_root
             settings["WORKSPACE_FILES_TARGET_ROOT"] = workspace_root
+        if "team_redis_secret" in local:
+            settings["TEAM_REDIS_URL_FILE"] = secret("trial-team-redis", "team-redis", local["team_redis_secret"], "url")
+        if "skill_hub_claim" in local:
+            settings["SKILL_HUB_ROOT"] = APP_MATERIALS + "/skill-hub"
+            attach("trial-skill-hub", "skill-hub", {
+                "persistentVolumeClaim": {"claimName": local["skill_hub_claim"]},
+            }, read_only=False)
     env = [{"name": TRIAL_ENV + name, "value": value} for name, value in settings.items()]
     env.append({"name": "SSL_CERT_FILE", "value": ca})
+    if side == "target" and registered_teams(config["source"]):
+        env.append({"name": "CLAWMANAGER_LEADER_LEASE_NAME", "value": TEAM_RUNTIME_LEASE})
     return volumes, mounts, env
 
 
@@ -912,8 +1066,13 @@ def app_patch(config, side, observed, container_name, artifact_import=False):
             native_workspace = source_workspace if side == "source" else "trial-app-workspace"
             history_volumes, history_mount, history_env, collector = native_history_materials(config, side, native_workspace)
         volumes, mounts, env = app_materials(config, side, source_workspace, artifact_import, target_pro_home)
-        if side == "source" and (collector is not None or "workspace_files" in local):
+        if side == "source" and (collector is not None or "workspace_files" in local or registered_teams(local) or
+                                 "lite_site_snapshot_uid" in local):
             restricted = {item["name"] for item in history_volumes} if collector is not None else set()
+            if "team_backups" in local:
+                restricted.add("trial-team-source")
+            if "lite_site_snapshot_uid" in local:
+                restricted.add("trial-lite-source")
             workspace_names = {item["name"] for item in pod.get("volumes", [])
                                if item.get("persistentVolumeClaim", {}).get("claimName") == local["workspace_claim"]}
             for item in containers + pod.get("initContainers", []):
@@ -929,6 +1088,11 @@ def app_patch(config, side, observed, container_name, artifact_import=False):
         if side == "target":
             archive_names = {item["name"] for item in pod.get("volumes", [])
                              if item.get("persistentVolumeClaim", {}).get("claimName") == local["artifact_claim"]}
+            skill_hub_names = {"trial-skill-hub"} if "skill_hub_claim" in local else set()
+            if skill_hub_names and any(
+                    item.get("persistentVolumeClaim", {}).get("claimName") == local["skill_hub_claim"]
+                    and item["name"] not in skill_hub_names for item in pod.get("volumes", [])):
+                raise ValueError("observed target Deployment declares the Skill Hub claim under another volume name")
             pro_workspace_names = {"trial-app-workspace"} if target_pro_home else set()
             if target_pro_home and any(v.get("persistentVolumeClaim", {}).get("claimName") == local["workspace_claim"] and
                                          v["name"] not in pro_workspace_names for v in pod.get("volumes", [])):
@@ -936,6 +1100,10 @@ def app_patch(config, side, observed, container_name, artifact_import=False):
             if artifact_import and archive_names - {"trial-app-archive", "trial-import-write"}:
                 raise ValueError("observed target Deployment declares the import claim under another volume name")
             for item in containers + pod.get("initContainers", []):
+                if (any(mount["name"] in skill_hub_names and not (item is container and mount in mounts)
+                        for mount in item.get("volumeMounts", [])) or
+                        any(device["name"] in skill_hub_names for device in item.get("volumeDevices", []))):
+                    raise ValueError("observed target Deployment exposes the Skill Hub volume outside the registered app mount")
                 if receiver is not None and item == receiver and any(item is candidate for candidate in containers):
                     continue
                 if collector is not None and item != collector:
@@ -981,6 +1149,12 @@ def app_patch(config, side, observed, container_name, artifact_import=False):
             selected + "/name": container_name, selected + "/image": local["image"],
         }
         patch = [{"op": "test", "path": path, "value": value} for path, value in identities.items()]
+        security = pod.get("securityContext") or {}
+        if (side == "target" and "lite_site_snapshot_uid" in config["source"] and security.get("fsGroup") is not None
+                and security.get("fsGroupChangePolicy") != "OnRootMismatch"):
+            # A remount must preserve restored workspace ownership and modes.
+            patch.append({"op": "add", "path": template + "/securityContext/fsGroupChangePolicy",
+                          "value": "OnRootMismatch"})
         if artifact_import and "trial-app-archive" in archive_names:
             pod, container = replace_legacy_target_archive(patch, pod, container, template, selected, local["artifact_claim"])
         patch_list(patch, pod, "volumes", template + "/volumes", volumes, "name")

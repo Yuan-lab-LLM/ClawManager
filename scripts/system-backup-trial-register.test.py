@@ -36,6 +36,59 @@ class TrialRegistrationTests(unittest.TestCase):
         self.config["target"]["cluster"] = "another-cluster"
         self.assertNotIn("-target-key", REGISTER["registration_manifests"](self.config, "source"))
 
+    def test_ai_gateway_is_an_optional_source_scope(self):
+        self.config["source"]["ai_gateway_backup"] = True
+        REGISTER["validate"](self.config)
+        self.config["source"]["ai_gateway_backup"] = "true"
+        with self.assertRaisesRegex(ValueError, "source.ai_gateway_backup must be a boolean"):
+            REGISTER["validate"](self.config)
+        self.config["source"]["ai_gateway_backup"] = True
+        self.config["target"]["ai_gateway_backup"] = True
+        with self.assertRaises(ValueError):
+            REGISTER["validate"](self.config)
+
+    def test_platform_resources_is_an_optional_source_scope(self):
+        self.config["source"]["resources_backup"] = True
+        REGISTER["validate"](self.config)
+        self.config["source"]["resources_backup"] = 1
+        with self.assertRaisesRegex(ValueError, "source.resources_backup must be a boolean"):
+            REGISTER["validate"](self.config)
+        self.config["source"]["resources_backup"] = True
+        self.config["target"]["resources_backup"] = True
+        with self.assertRaises(ValueError):
+            REGISTER["validate"](self.config)
+
+    def test_extensions_require_their_parent_scope_and_source_registration(self):
+        source, target = self.config["source"], self.config["target"]
+        source["openclaw_config_backup"] = True
+        with self.assertRaisesRegex(ValueError, "source.openclaw_config_backup requires source.skill_hub_backup"):
+            REGISTER["validate"](self.config)
+        source["skill_hub_backup"], target["skill_hub_claim"] = True, "trial-skill-hub"
+        source["site_settings_backup"] = True
+        with self.assertRaisesRegex(ValueError, "source.site_settings_backup requires source.resources_backup"):
+            REGISTER["validate"](self.config)
+        source["resources_backup"] = True
+        REGISTER["validate"](self.config)
+        target["site_settings_backup"] = True
+        with self.assertRaises(ValueError):
+            REGISTER["validate"](self.config)
+
+    def test_skill_hub_requires_dedicated_target_storage(self):
+        source, target = self.config["source"], self.config["target"]
+        source["skill_hub_backup"] = True
+        with self.assertRaisesRegex(ValueError, "dedicated target.skill_hub_claim"):
+            REGISTER["validate"](self.config)
+        target["skill_hub_claim"] = target["artifact_claim"]
+        with self.assertRaisesRegex(ValueError, "overlaps the archive"):
+            REGISTER["validate"](self.config)
+        target["skill_hub_claim"] = "trial-skill-hub"
+        REGISTER["validate"](self.config)
+        for page_upload in (False, True):
+            volumes, mounts, settings = REGISTER["app_materials"](self.config, "target", artifact_import=page_upload)
+            self.assertTrue(any(vol["name"] == "trial-skill-hub" and vol["persistentVolumeClaim"]["claimName"] == "trial-skill-hub" for vol in volumes))
+            self.assertTrue(any(mount["name"] == "trial-skill-hub" and not mount.get("readOnly", False) for mount in mounts))
+            self.assertTrue(any(var["name"] == "SYSTEM_BACKUP_TRIAL_SKILL_HUB_ROOT" for var in settings))
+
     def test_placeholders_do_not_include_sql_owner_or_secret_material(self):
         items = REGISTER["placeholders"](self.config, "target")["items"]
         self.assertEqual({item["metadata"]["name"] for item in items}, {"trial-key", "trial-target-reader", "trial-target-writer", "trial-target-runtime"})
@@ -72,6 +125,139 @@ class TrialRegistrationTests(unittest.TestCase):
         ])
         self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": target["service_account"],
                                                 "namespace": target["namespace"]}])
+
+    def test_team_registration_binds_snapshot_and_target_redis(self):
+        source, target = self.config["source"], self.config["target"]
+        source["workspace_claim"] = "stopped-team-snapshot"
+        source["team_backup"] = {
+            "team_id": 7, "user_id": 12, "source_claim": "clawreef-team-7-shared",
+            "stop_operation_id": "77777777-8888-4999-8aaa-bbbbbbbbbbbb",
+            "snapshot_claim_uid": "77777777-8888-4999-8aaa-bbbbbbbbbbbc",
+            "snapshot_at": "2026-12-04T15:00:00+08:00",
+        }
+        target["team_redis_secret"] = "trial-team-redis-credentials"
+        target["runtime_activation"] = {
+            "deployment": "clawmanager", "container": "app", "enable_runtime_pools": True,
+            "uid": "77777777-8888-4999-8aaa-bbbbbbbbbbbd",
+        }
+        target["workspace_storage_class"] = target["instance_storage_class"]
+        REGISTER["validate"](self.config)
+        volumes, mounts, _ = REGISTER["app_materials"](self.config, "source")
+        snapshot, = [v for v in volumes if v["name"] == "trial-team-source"]
+        self.assertEqual(snapshot["persistentVolumeClaim"], {"claimName": "stopped-team-snapshot", "readOnly": True})
+        mount, = [m for m in mounts if m["name"] == "trial-team-source"]
+        self.assertEqual(mount["subPath"], "teams/user-12/team-7-shared")
+        self.assertTrue(mount["readOnly"])
+        _, mounts, env = REGISTER["app_materials"](self.config, "target")
+        self.assertIn("/run/clawmanager-trial/workspace", {mount["mountPath"] for mount in mounts})
+        self.assertIn("SYSTEM_BACKUP_TRIAL_TEAM_REDIS_URL_FILE", {value["name"] for value in env})
+        name = "clawmanager-controlplane-leader"
+        names = [name, "clawmanager-runtime-scheduler"]
+        self.assertIn({"name": "CLAWMANAGER_LEADER_LEASE_NAME", "value": name}, env)
+        specs = REGISTER["registration_manifests"](self.config, "target").split("\n---\n")
+        leader, scheduler, role, binding = (json.loads(spec) for spec in specs[-4:])
+        for lease, lease_name in zip((leader, scheduler), names):
+            self.assertEqual(lease["kind"], "Lease")
+            self.assertEqual(lease["metadata"], {"namespace": target["namespace"], "name": lease_name})
+        self.assertEqual(role["metadata"]["namespace"], target["namespace"])
+        self.assertEqual(role["rules"], [
+            {"apiGroups": ["coordination.k8s.io"], "resources": ["leases"], "resourceNames": names, "verbs": ["get", "update"]},
+            {"apiGroups": [""], "resources": ["endpoints"], "resourceNames": ["clawmanager-gateway"], "verbs": ["get"]},
+        ])
+        self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": target["service_account"],
+                                                "namespace": target["namespace"]}])
+        self.assertNotIn(name, REGISTER["registration_manifests"](self.config, "source"))
+        bus = REGISTER["placeholders"](self.config, "target")["items"][-1]["metadata"]
+        self.assertEqual(bus["namespace"], target["namespace"] + "-user-12")
+        self.assertEqual(bus["name"], "clawreef-team-7-bus")
+        target["runtime_activation"]["enable_runtime_pools"] = False
+        REGISTER["validate"](self.config)
+        activation = target.pop("runtime_activation")
+        with self.assertRaisesRegex(ValueError, "Team backup requires"):
+            REGISTER["validate"](self.config)
+        target["runtime_activation"] = activation
+        first = source.pop("team_backup")
+        second = {**first, "team_id": 8, "source_claim": "clawreef-team-8-shared"}
+        third = {**first, "team_id": 9, "user_id": 13, "source_claim": "clawreef-team-9-shared"}
+        source["team_backups"] = [first, second, third]
+        REGISTER["validate"](self.config)
+        _, mounts, env = REGISTER["app_materials"](self.config, "source")
+        root = next(item["value"] for item in env if item["name"] == "SYSTEM_BACKUP_TRIAL_TEAM_WORKSPACE_SOURCE_ROOT")
+        self.assertEqual(
+            [(m["mountPath"], m["subPath"], m["readOnly"]) for m in mounts if m["name"] == "trial-team-source"],
+            [(f'{root}/{t["team_id"]}', f'teams/user-{t["user_id"]}/team-{t["team_id"]}-shared', True)
+             for t in source["team_backups"]],
+        )
+        specs = REGISTER["registration_manifests"](self.config, "target").split("\n---\n")
+        roles = [spec for spec in (json.loads(raw) for raw in specs if raw.lstrip().startswith("{"))
+                 if spec["kind"] == "Role" and spec["metadata"]["name"] == "trial-restore-team-bus"]
+        self.assertEqual({r["metadata"]["namespace"]: r["rules"][0]["resourceNames"] for r in roles}, {
+            target["namespace"] + "-user-12": ["clawreef-team-7-bus", "clawreef-team-8-bus"],
+            target["namespace"] + "-user-13": ["clawreef-team-9-bus"],
+        })
+        buses = [item["metadata"]["name"] for item in REGISTER["placeholders"](self.config, "target")["items"] if "labels" in item["metadata"]]
+        self.assertEqual(buses, ["clawreef-team-7-bus", "clawreef-team-8-bus", "clawreef-team-9-bus"])
+        for invalid in ([first, first], [first, {**second, "snapshot_claim_uid": first["stop_operation_id"]}], [first] * 5):
+            source["team_backups"] = invalid
+            with self.assertRaises(ValueError):
+                REGISTER["validate"](self.config)
+
+    def test_lite_site_uses_one_read_only_source_snapshot(self):
+        source, target = self.config["source"], self.config["target"]
+        source["workspace_claim"] = "lite-site-snapshot"
+        source["lite_site_snapshot_uid"] = "77777777-8888-4999-8aaa-bbbbbbbbbbbc"
+        target["workspace_storage_class"] = target["instance_storage_class"]
+        target["runtime_activation"] = {
+            "deployment": "clawmanager", "container": "app", "enable_runtime_pools": True,
+            "uid": "77777777-8888-4999-8aaa-bbbbbbbbbbbd",
+        }
+        REGISTER["validate"](self.config)
+        volumes, mounts, env = REGISTER["app_materials"](self.config, "source")
+        snapshot, = [volume for volume in volumes if volume["name"] == "trial-lite-source"]
+        self.assertEqual(snapshot["persistentVolumeClaim"], {"claimName": "lite-site-snapshot", "readOnly": True})
+        mount, = [item for item in mounts if item["name"] == "trial-lite-source"]
+        self.assertTrue(mount["readOnly"])
+        self.assertNotIn("subPath", mount)
+        self.assertIn({"name": "SYSTEM_BACKUP_TRIAL_LITE_SITE_SOURCE_ROOT", "value": mount["mountPath"]}, env)
+        _, mounts, env = REGISTER["app_materials"](self.config, "target")
+        self.assertIn({"name": "SYSTEM_BACKUP_TRIAL_WORKSPACE_FILES_TARGET_ROOT",
+                       "value": REGISTER["RUNTIME_WORKSPACE_TARGET_ROOT"]}, env)
+        self.assertNotIn("trial-lite-source", {item["name"] for item in mounts})
+        observed = self.deployment("target")
+        observed["metadata"]["uid"] = target["runtime_activation"]["uid"]
+        security = {"fsGroup": target["prepare"]["volume_group"], "fsGroupChangePolicy": "Always"}
+        observed["spec"]["template"]["spec"]["securityContext"] = security
+        policy_path = "/spec/template/spec/securityContext/fsGroupChangePolicy"
+        self.assertIn({"op": "add", "path": policy_path, "value": "OnRootMismatch"},
+                      REGISTER["app_patch"](self.config, "target", observed, "app"))
+        security["fsGroupChangePolicy"] = "OnRootMismatch"
+        self.assertFalse(any(op["path"] == policy_path for op in REGISTER["app_patch"](self.config, "target", observed, "app")))
+        source.update(skill_hub_backup=True, ai_gateway_backup=True, resources_backup=True, openclaw_config_backup=True,
+                      site_settings_backup=True)
+        target.update(skill_hub_claim="skill-packages", team_redis_secret="target-team-redis")
+        source["team_backups"] = [
+            {"team_id": team_id, "user_id": 12, "source_claim": f"team-{team_id}-share",
+             "stop_operation_id": "77777777-8888-4999-8aaa-bbbbbbbbbbbd", "snapshot_at": "2026-12-01T00:00:00Z",
+             "snapshot_claim_uid": source["lite_site_snapshot_uid"]}
+            for team_id in range(1, 6)
+        ]
+        REGISTER["validate"](self.config)
+        volumes, _, _ = REGISTER["app_materials"](self.config, "source")
+        snapshots = [entry["persistentVolumeClaim"] for entry in volumes
+                     if entry["name"] in {"trial-lite-source", "trial-team-source"}]
+        self.assertEqual(snapshots, [{"claimName": "lite-site-snapshot", "readOnly": True}] * 2)
+        source["team_backups"][0]["snapshot_claim_uid"] = "77777777-8888-4999-8aaa-bbbbbbbbbbbd"
+        with self.assertRaises(ValueError):
+            REGISTER["validate"](self.config)
+        source["team_backups"][0]["snapshot_claim_uid"] = source["lite_site_snapshot_uid"]
+        target["runtime_activation"]["enable_runtime_pools"] = False
+        REGISTER["validate"](self.config)
+        source.pop("team_backups")
+        target.pop("team_redis_secret")
+        target.pop("team_manager_service", None)
+        target.pop("runtime_activation")
+        with self.assertRaisesRegex(ValueError, "Lite site backup requires"):
+            REGISTER["validate"](self.config)
 
     def test_yaml_like_names_stay_strings(self):
         self.config["source"]["prepare"]["service_account"] = "null"
@@ -341,7 +527,7 @@ class TrialRegistrationTests(unittest.TestCase):
                 "workspace_files": {"user_id": 7, "instance_id": instance, "runtime": "hermes",
                                     "relative_root": "home/projects"},
             }
-            for instance in (13, 14)
+            for instance in range(13, 29)
         ]
         REGISTER["validate"](self.config)
         pod = self.deployment("source")["spec"]["template"]["spec"]
@@ -350,7 +536,8 @@ class TrialRegistrationTests(unittest.TestCase):
             self.config, "source", pod, pod["containers"][1], [])
         shared, = [v for v in volumes if "persistentVolumeClaim" in v]
         self.assertTrue(shared["persistentVolumeClaim"]["readOnly"])
-        for identity, worker in zip((13, 14), workers):
+        self.assertEqual(len(workers), 16)
+        for identity, worker in zip(range(13, 29), workers):
             home = f"hermes/user-7/instance-{identity}/home"
             worker_mount, = [m for m in worker["volumeMounts"] if m["name"] == shared["name"]]
             self.assertEqual(worker_mount["subPath"], home)
@@ -358,6 +545,13 @@ class TrialRegistrationTests(unittest.TestCase):
             self.assertIn(home + "/projects", {m.get("subPath") for m in mounts})
             self.assertIn({"name": f"SYSTEM_BACKUP_TRIAL_CONTENT_{identity}_HERMES_HISTORY_SOURCE_SOCKET",
                            "value": f"/run/clawmanager-trial/c-{identity}/history.sock"}, env)
+        entry = self.config["instance_contents"][-1]
+        self.config["instance_contents"].append({
+            **entry, "hermes_history": {**entry["hermes_history"], "instance_id": 29},
+            "workspace_files": {**entry["workspace_files"], "instance_id": 29},
+        })
+        with self.assertRaises(ValueError):
+            REGISTER["validate"](self.config)
 
     def test_workspace_selection_mounts_only_the_registered_subtree(self):
         local = self.config["source"]

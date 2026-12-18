@@ -11,6 +11,15 @@ type Placement struct {
 	Namespace, StorageClass, PVC string
 	ProPVC                       *TrialInstancePVC
 	ProPVCs                      []TrialInstancePVC
+	Team                         *TrialTeamPlacement
+	Teams                        []*TrialTeamPlacement
+}
+
+func (p Placement) teamPlacements() []*TrialTeamPlacement {
+	if p.Team != nil {
+		return []*TrialTeamPlacement{p.Team}
+	}
+	return p.Teams
 }
 
 type TrialInstancePVC struct {
@@ -80,7 +89,7 @@ func checkDrillExecutableSchema(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-func checkBlankWithSeeds(ctx context.Context, tx *sql.Tx, tables []Table, trialSeeds map[string][32]byte) error {
+func checkBlankWithSeeds(ctx context.Context, tx *sql.Tx, tables []Table, trialSeeds map[string][32]byte, content TrialCatalogContent) error {
 	if err := checkDrillExecutableSchema(ctx, tx); err != nil {
 		return err
 	}
@@ -100,6 +109,20 @@ func checkBlankWithSeeds(ctx context.Context, tx *sql.Tx, tables []Table, trialS
 		}
 		if t.Engine != "InnoDB" {
 			return ErrSchema
+		}
+		if t.Name == "skill_hub_tags" && content.SkillHub {
+			if err := checkTrialSkillHubSeedTags(ctx, tx); err != nil {
+				return err
+			}
+			continue
+		}
+		if (t.Name == "system_image_settings" && content.Resources) ||
+			(t.Name == "northbound_admin_settings" && content.SiteSettings) {
+			// Replace prepared defaults only within the corresponding restore.
+			if _, err := trialSeedDigest(ctx, tx, t); err != nil {
+				return err
+			}
+			continue
 		}
 		name, _ := quoted(t.Name)
 		var count int

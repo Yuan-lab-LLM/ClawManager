@@ -18,6 +18,13 @@ import (
 
 const deliveryDeadline = 4 * time.Minute
 
+func (p trialEnvironment) deliveryDeadline() time.Duration {
+	if p.Source.LiteSiteSnapshotUID != "" {
+		return liteSiteDeadline
+	}
+	return deliveryDeadline
+}
+
 func (s *Service) importSocket() string {
 	socket := s.value("IMPORT_SOCKET")
 	if !filepath.IsAbs(socket) || filepath.Clean(socket) != socket {
@@ -34,17 +41,23 @@ func (s *Service) importSocketReady() bool {
 func (s *Service) handleImport(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	if c.Request.Header.Get("Content-Type") != transferMediaType ||
-		c.Request.ContentLength <= 0 || c.Request.ContentLength > maxTransferSize {
+		c.Request.ContentLength <= 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"code": "invalid_trial_artifact_package"})
 		return
 	}
-	ctx, cancel := context.WithTimeout(c.Request.Context(), deliveryDeadline)
-	defer cancel()
-	environment := s.environment(ctx, false)
+	environment := s.environment(c.Request.Context(), false)
 	if environment.Profile == nil || environment.missing("target") != "" || !s.importSocketReady() {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"code": "trial_artifact_import_unavailable"})
 		return
 	}
+	profile := *environment.Profile
+	limit := profile.deliveryLimit()
+	if c.Request.ContentLength > limit {
+		c.JSON(http.StatusBadRequest, gin.H{"code": "invalid_trial_artifact_package"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), profile.deliveryDeadline())
+	defer cancel()
 	if missing := s.restoreReadiness(ctx); len(missing) != 0 {
 		c.JSON(http.StatusServiceUnavailable, Readiness{RestoreMissing: missing})
 		return
@@ -62,14 +75,16 @@ func (s *Service) handleImport(c *gin.Context) {
 		s.checking = false
 		s.mu.Unlock()
 	}()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://trial-import/delivery", http.MaxBytesReader(c.Writer, c.Request.Body, maxTransferSize))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://trial-import/delivery", http.MaxBytesReader(c.Writer, c.Request.Body, limit))
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"code": "invalid_trial_artifact_package"})
 		return
 	}
 	req.ContentLength = c.Request.ContentLength
 	req.Header.Set("Content-Type", transferMediaType)
-	response, err := privateSocketClient(s.importSocket()).Do(req)
+	client := privateSocketClient(s.importSocket())
+	client.Timeout = profile.deliveryDeadline()
+	response, err := client.Do(req)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"code": "trial_artifact_import_unavailable"})
 		return
@@ -132,7 +147,7 @@ func (s *Service) RunArtifactImporter(ctx context.Context) error {
 	}
 	server := &http.Server{
 		Handler: artifactImporter(root, profile), ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout: deliveryDeadline, WriteTimeout: deliveryDeadline, MaxHeaderBytes: 4096,
+		ReadTimeout: profile.deliveryDeadline(), WriteTimeout: profile.deliveryDeadline(), MaxHeaderBytes: 4096,
 		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
 	done := make(chan struct{})
@@ -176,7 +191,7 @@ func artifactImporter(root *os.Root, profile trialEnvironment) http.Handler {
 	})
 	mux.HandleFunc("POST /delivery", func(w http.ResponseWriter, request *http.Request) {
 		if request.Header.Get("Content-Type") != transferMediaType ||
-			request.ContentLength <= 0 || request.ContentLength > maxTransferSize {
+			request.ContentLength <= 0 || request.ContentLength > profile.deliveryLimit() {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -185,7 +200,7 @@ func artifactImporter(root *os.Root, profile trialEnvironment) http.Handler {
 			return
 		}
 		defer upload.Unlock()
-		body := http.MaxBytesReader(w, request.Body, maxTransferSize)
+		body := http.MaxBytesReader(w, request.Body, profile.deliveryLimit())
 		handoff, err := receiveDelivery(request.Context(), root, profile, body)
 		switch {
 		case errors.Is(err, errTransfer):

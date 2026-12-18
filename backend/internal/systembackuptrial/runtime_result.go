@@ -10,6 +10,7 @@ import (
 
 	"clawreef/internal/middleware"
 	"clawreef/internal/repository"
+	domain "clawreef/internal/systembackuptrial/records"
 	"github.com/gin-gonic/gin"
 )
 
@@ -33,6 +34,12 @@ type runtimeRestoreSession struct {
 	Agent       string `json:"agent,omitempty"`
 }
 
+type runtimeRestoreTeam struct {
+	ID     int    `json:"team_id"`
+	UserID int    `json:"-"`
+	Name   string `json:"name"`
+}
+
 // The result is reconstructed from the admitted artifact, including on restart.
 // It contains navigation metadata only, with no transcripts or access tokens.
 func (s *Service) RegisterRuntimeResult(api *gin.RouterGroup, users repository.UserRepository, backupID string) {
@@ -49,11 +56,34 @@ func (s *Service) RegisterRuntimeResult(api *gin.RouterGroup, users repository.U
 			}
 		}
 		c.Header("Cache-Control", "no-store")
-		c.JSON(http.StatusOK, gin.H{"backup_id": backupID, "restore_run_id": s.runtimeResultID, "instances": visible})
+		result := gin.H{"backup_id": backupID, "restore_run_id": s.runtimeResultID, "instances": visible}
+		if s.runtimeTeam != nil && s.runtimeTeam.UserID == user.ID {
+			result["team"] = s.runtimeTeam
+		}
+		var teams []runtimeRestoreTeam
+		for _, team := range s.runtimeTeams {
+			if team.UserID == user.ID {
+				teams = append(teams, team)
+			}
+		}
+		if len(teams) != 0 {
+			result["teams"] = teams
+		}
+		if s.runtimeAIGateway && user.Role == "admin" {
+			result["ai_gateway"] = true
+		}
+		if s.runtimeResources && user.Role == "admin" {
+			result["resources"] = true
+		}
+		if s.runtimeSkillHubPath != "" {
+			result["skill_hub"] = true
+		}
+		c.JSON(http.StatusOK, result)
 	})
 }
 
 func (s *Service) describeRuntimeResult(bundle restoredArtifact, items instanceRestoreContents) []runtimeRestoreInstance {
+	teamInstances := domain.TrialTeamInstanceIDs(bundle.snapshot)
 	byID := make(map[int]instanceRestoreContent, len(items))
 	for _, item := range items {
 		byID[item.descriptor.InstanceID] = item
@@ -65,6 +95,9 @@ func (s *Service) describeRuntimeResult(bundle restoredArtifact, items instanceR
 			continue
 		}
 		for _, row := range table.Rows {
+			if teamInstances[row["id"].String()] {
+				continue
+			}
 			id, _ := strconv.Atoi(row["id"].String())
 			userID, _ := strconv.Atoi(row["user_id"].String())
 			instance := runtimeRestoreInstance{ID: id, UserID: userID, Name: row["name"].String(),

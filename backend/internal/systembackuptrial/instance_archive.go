@@ -23,8 +23,7 @@ func (s backupSelection) validInstanceContents() bool {
 	if len(s.Contents) == 0 {
 		return true
 	}
-	if len(s.Contents) > maxInstanceContents || s.HistorySHA256 != "" || s.WorkspaceSHA256 != "" ||
-		s.HistorySessions != nil || s.NativeSessions != nil || s.WorkspaceDir != nil {
+	if len(s.Contents) > maxInstanceContents || s.hasSingleContent() {
 		return false
 	}
 	seen := make(map[int]bool, len(s.Contents))
@@ -48,6 +47,11 @@ func (s backupSelection) validInstanceContents() bool {
 		}
 	}
 	return true
+}
+
+func (s backupSelection) hasSingleContent() bool {
+	return s.HistorySHA256 != "" || s.WorkspaceSHA256 != "" ||
+		s.HistorySessions != nil || s.NativeSessions != nil || s.WorkspaceDir != nil
 }
 
 type instanceContentManifest struct {

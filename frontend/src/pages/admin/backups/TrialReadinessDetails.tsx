@@ -6,7 +6,7 @@ export type ReadinessDetails = {
 };
 
 const descriptions: Record<string, [string, string]> = {
-  preparation: ['试行环境准备', 'Trial environment preparation'],
+  preparation: ['环境准备', 'Environment preparation'],
   database_ca: ['数据库 CA 文件', 'Database CA file'],
   source_credential: ['源库凭据', 'Source database credentials'],
   source_read: ['源库身份、只读权限和表结构', 'Source identity, read-only grants and schema'],
@@ -23,7 +23,7 @@ const descriptions: Record<string, [string, string]> = {
   target_reader: ['目标独立复核账号与只读权限', 'Target verifier identity and read-only grants'],
   target_accounts: ['写入与复核账号独立性', 'Writer and verifier separation'],
   target_schema: ['目标基础表结构', 'Target required schema'],
-  encryption_key: ['试行加密密钥', 'Trial encryption key'],
+  encryption_key: ['备份加密密钥', 'Backup encryption key'],
   target_archive: ['目标归档只读挂载', 'Read-only target archive mount'],
   target_importer: ['交付包接收器写入和读回', 'Delivery importer write and readback'],
   target_hermes: ['Hermes 会话恢复服务', 'Hermes session restore service'],

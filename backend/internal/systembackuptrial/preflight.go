@@ -24,6 +24,8 @@ type restorePreflight struct {
 	WorkspaceDir     *workspaceSelection      `json:"workspace_directory,omitempty"`
 	InstanceContents []instanceContentReceipt `json:"instance_contents,omitempty"`
 	InstanceStarts   []restoreInstanceStart   `json:"instance_starts,omitempty"`
+	Team             *teamBackupManifest      `json:"team_backup,omitempty"`
+	Teams            []teamBackupManifest     `json:"team_backups,omitempty"`
 }
 
 func (s *Service) handleRestorePreflight(c *gin.Context) {
@@ -139,6 +141,12 @@ func (s *Service) restoreTargets(ctx context.Context, bundle restoredArtifact, p
 
 func (s *Service) checkRestoreArtifact(ctx context.Context, id string) (result restorePreflight) {
 	result.BackupID = id
+	if profile, err := s.environmentProfile(); err == nil {
+		if err := s.checkTrialTargetReset(profile); errors.Is(err, errTrialResetPending) {
+			result.Missing = category(err)
+			return result
+		}
+	}
 	uuid := s.value("RESTORE_UUID")
 	if s.value("RESTORE_ISOLATED") != "true" || uuid == "" {
 		result.Missing = "restore_isolation"
@@ -178,6 +186,39 @@ func (s *Service) checkRestoreArtifact(ctx context.Context, id string) (result r
 	// A missing target mount may fail content preflight. Keep the registered
 	// startup diagnostics visible so the administrator can identify that claim.
 	defer func() { result.InstanceStarts = s.checkInstanceStarts(ctx, bundle) }()
+	if m.SkillHub != nil {
+		root, err := s.openSkillHubTarget()
+		if err != nil {
+			result.Missing = category(err)
+			return result
+		}
+		root.Close()
+	}
+	if m.Lite != nil {
+		profile, err := s.environmentProfile()
+		if err != nil || profile.Source.LiteSiteSnapshotUID == "" {
+			result.Missing = "restore_isolation"
+			return result
+		}
+		if err := s.checkLiteWorkspacePart(*m.Lite); err != nil {
+			result.Missing = "restore_artifact_readback"
+			return result
+		}
+		root, err := s.openWorkspaceTarget()
+		if err != nil {
+			result.Missing = category(err)
+			return result
+		}
+		root.Close()
+	}
+	if m.isTeamBackup() {
+		result.Team = m.Team
+		result.Teams = m.Teams
+		if err := s.checkTeamRestore(ctx, bundle); err != nil {
+			result.Missing = category(err)
+		}
+		return result
+	}
 	items, err := s.instanceRestoreTargets(ctx, bundle, "")
 	if err != nil {
 		result.Missing = category(err)

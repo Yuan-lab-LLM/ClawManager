@@ -39,6 +39,13 @@ const server = await createServer({
 });
 
 const source = { user_id: 7, instance_id: 42 };
+const scopeNames = {
+  en: ['All available content', 'Choose backup contents'],
+  zh: ['全部可备份内容', '自选备份内容'],
+  ja: ['バックアップ可能なすべての内容', '内容を選択'],
+  ko: ['백업 가능한 모든 콘텐츠', '백업 내용 선택'],
+  de: ['Alle sicherbaren Inhalte', 'Inhalte auswählen'],
+};
 const sessions = (count, start = 1) => Array.from({ length: count }, (_, index) => ({
   id: `session-${String(index + start).padStart(3, '0')}`,
   title: `Conversation ${index + start} ${'长いセッション名'.repeat(12)}`,
@@ -51,9 +58,11 @@ try {
   const executablePath = process.env.CM_BROWSER_EXECUTABLE;
   browser = await chromium.launch(executablePath ? { executablePath } : { channel: 'chrome' });
 
-  async function open({ locale = 'en', width = 1440, runtime = 'hermes', mode = 'lite', history, backupOptions }) {
+  async function open({ locale = 'en', width = 1440, runtime = 'hermes', mode = 'lite', history, backupOptions, teamID, teamIDs, gateway = false, skillHub = false, resources = false, liteSite = false, custom = true, taskError, counts }) {
     const page = await browser.newPage({ viewport: { width, height: 900 } });
     const submissions = [];
+    const teamSubmissions = [];
+    let fixtureTask = null;
     const instanceName = { hermes: 'Hermes', opencode: 'OpenCode', openclaw: 'OpenClaw', 'deepseek-harness': 'DeepSeek Harness' }[runtime];
     const workspace = { ...source, runtime, relative_root: 'project' };
     const historySource = runtime === 'hermes' ? { hermes_source: source } : { native_source: { ...source, runtime } };
@@ -63,9 +72,18 @@ try {
       const endpoint = new URL(request.url());
       switch (endpoint.pathname.split('/').at(-1)) {
         case 'readiness':
-          return route.fulfill({ json: { missing: [], restore_missing: [], environment: { state: 'prepared', profile: { side: 'source', revision: 'fixture', source: {}, target: {} } } } });
+          return route.fulfill({ json: { missing: [], restore_missing: [], environment: { state: 'prepared', profile: {
+            side: 'source', revision: 'fixture', source: {
+              ...(teamID && { team_backup: { team_id: teamID, user_id: 7 } }),
+              ...(teamIDs && { team_backups: teamIDs.map((team_id) => ({ team_id, user_id: 7 })) }),
+              ...(gateway && { ai_gateway_backup: true }),
+              ...(skillHub && { skill_hub_backup: true }),
+              ...(resources && { resources_backup: true }),
+              ...(liteSite && { lite_site_snapshot_uid: 'fixture' }),
+            }, target: {},
+          } } } });
         case 'task':
-          return route.fulfill({ json: { task: null } });
+          return route.fulfill({ json: { task: fixtureTask } });
         case 'backup-options':
           if (backupOptions) return backupOptions(route, endpoint.searchParams);
           return route.fulfill({ json: {
@@ -84,17 +102,116 @@ try {
           return route.fulfill({ json: { ...workspace, relative_dir: 'project', directories: [] } });
         case 'backups':
           assert.equal(request.method(), 'POST');
+          if (endpoint.pathname.endsWith('/teams/backups')) {
+            teamSubmissions.push(request.postData());
+            return route.fulfill({ json: { id: 'fixture-team-job', status: 'succeeded', stage: 'ready', readback_verified: true } });
+          }
           submissions.push(request.postDataJSON());
-          return route.fulfill({ json: { id: 'fixture-job', status: 'succeeded', stage: 'ready', readback_verified: true } });
+          if (taskError) {
+            fixtureTask = { id: 'fixture-job', status: 'failed', stage: 'capture', error: taskError };
+            return route.fulfill({ json: fixtureTask });
+          }
+          fixtureTask = { id: 'fixture-job', status: 'succeeded', stage: 'ready', readback_verified: true, counts };
+          return route.fulfill({ json: fixtureTask });
         default:
           return route.fulfill({ status: 404, json: {} });
       }
     });
     await page.goto(origin + fixture, { waitUntil: 'domcontentloaded', timeout: 90000 });
-    await page.getByRole('button', { name: locale === 'zh' ? '选择备份内容' : 'Choose backup contents' }).click();
-    if (!backupOptions) await page.getByRole('checkbox', { name: `${instanceName} fixture`, exact: false }).check();
-    return { page, submissions, picker: page.getByRole('region', { name: new RegExp(`^${instanceName}`) }) };
+    await page.getByRole('button', { name: locale === 'zh' ? '创建备份' : 'Create backup' }).click();
+    if (custom) await page.getByRole('radio', { name: scopeNames[locale][1], exact: true }).check();
+    if (custom && !backupOptions) await page.getByRole('checkbox', { name: `${instanceName} fixture`, exact: false }).check();
+    return { page, submissions, teamSubmissions, picker: page.getByRole('region', { name: new RegExp(`^${instanceName}`) }) };
   }
+
+  const whole = await open({ liteSite: true, teamIDs: [101, 102], gateway: true, skillHub: true, resources: true,
+    custom: false, backupOptions: (route) => route.fulfill({ json: { users: [], instances: [] } }),
+    counts: { users: 1103, instances: 4202, teams: 2, skills: 1, llm_models: 1, audit_logs: 10, egress_private_exceptions: 0, skill_blobs: 1 } });
+  const wholeScope = whole.page.getByRole('group', { name: 'Backup contents', exact: true });
+  const wholeChoice = wholeScope.getByRole('radio', { name: 'All available content', exact: true });
+  await expect(wholeChoice).toBeChecked();
+  await expect(wholeChoice).toBeFocused();
+  await expect(wholeScope.getByText('Includes Skill Hub', { exact: true })).toBeVisible();
+  assert.deepEqual(whole.submissions, []);
+  await whole.page.keyboard.press('Escape');
+  await expect(wholeScope).toHaveCount(0);
+  const createBackup = whole.page.getByRole('button', { name: 'Create backup', exact: true });
+  await expect(createBackup).toBeFocused();
+  const downloads = whole.page.getByRole('button', { name: 'Download', exact: true });
+  await downloads.focus();
+  await whole.page.keyboard.press('Enter');
+  await expect(whole.page.getByRole('menuitem', { name: 'Configuration summary', exact: true })).toBeVisible();
+  await expect(whole.page.getByRole('menuitem', { name: 'Environment check report', exact: true })).toBeVisible();
+  await whole.page.keyboard.press('Escape');
+  await expect(downloads).toBeFocused();
+  await createBackup.click();
+  await wholeScope.getByRole('button', { name: 'Create backup', exact: true }).click();
+  await expect.poll(() => whole.submissions).toEqual([{ mode: 'all', team_ids: [101, 102], ai_gateway: true, skill_hub: true, resources: true }]);
+  const details = whole.page.getByText('Backup details', { exact: true });
+  await details.focus();
+  await whole.page.keyboard.press('Enter');
+  const technicalDetails = whole.page.getByText('Technical details', { exact: true });
+  await expect(whole.page.getByRole('heading', { name: 'Accounts and instances' })).toBeVisible();
+  await expect(whole.page.getByRole('definition').filter({ hasText: /^4,202$/ })).toBeVisible();
+  await expect(whole.page.getByText('Outbound access exceptions', { exact: true })).toHaveCount(0);
+  await expect(whole.page.getByText('skill_blobs', { exact: true })).toBeHidden();
+  for (const width of [1440, 1280, 768, 390]) {
+    await whole.page.setViewportSize({ width, height: 900 });
+    assert.ok(await whole.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    if (process.env.CM_TRIAL_SCREENSHOTS) {
+      await whole.page.screenshot({ path: path.join(process.env.CM_TRIAL_SCREENSHOTS, `backup-details-en-${width}.png`), fullPage: true });
+    }
+  }
+  await technicalDetails.focus();
+  await whole.page.keyboard.press('Space');
+  await expect(whole.page.getByText('skill_blobs', { exact: true })).toBeVisible();
+  await expect(whole.page.getByText('egress_private_exceptions', { exact: true })).toBeVisible();
+  await expect(whole.page.getByText('fixture-job', { exact: true })).toBeHidden();
+  await whole.page.getByText('Task ID and verification', { exact: true }).click();
+  await expect(whole.page.getByText('fixture-job', { exact: true })).toBeVisible();
+  await whole.page.close();
+
+  const failedBackup = await open({ locale: 'zh', width: 390, liteSite: true, skillHub: true,
+    custom: false, taskError: 'skill_hub_packages', backupOptions: (route) => route.fulfill({ json: { users: [], instances: [] } }) });
+  await failedBackup.page.getByRole('button', { name: '创建备份', exact: true }).click();
+  await expect(failedBackup.page.getByRole('alert').filter({ hasText: '任务失败' })).toContainText('无法核对源端 Skill Hub 安装包');
+  await expect(failedBackup.page.getByRole('button', { name: '下载备份交付包' })).toHaveCount(0);
+  await failedBackup.page.close();
+
+  const liteUsers = Array.from({ length: 1050 }, (_, index) => ({
+    id: index + 1, name: 'Lite account', active_admin: index === 0,
+  }));
+  const liteInstances = Array.from({ length: 4100 }, (_, index) => ({
+    id: index + 1, user_id: 1 + index % liteUsers.length, name: 'Lite fixture instance',
+    mode: 'lite', type: 'hermes', owner_active_admin: index === 0,
+  }));
+  const liteScope = await open({ liteSite: true, backupOptions: (route, query) => {
+    assert.equal(query.get('lite_site'), 'true');
+    const afterUser = Number(query.get('after_user'));
+    const afterInstance = Number(query.get('after_instance'));
+    const users = liteUsers.slice(afterUser, afterUser + 500);
+    const instances = liteInstances.slice(afterInstance, afterInstance + 500);
+    return route.fulfill({ json: {
+      selection_limit: 8192, users, instances,
+      next_user_id: afterUser + users.length < liteUsers.length ? users.at(-1).id : undefined,
+      next_instance_id: afterInstance + instances.length < liteInstances.length ? instances.at(-1).id : undefined,
+    } });
+  } });
+  await liteScope.page.getByRole('button', { name: 'Select all accounts' }).click();
+  await expect(liteScope.page.getByRole('button', { name: 'Clear account selection' })).toBeEnabled({ timeout: 25000 });
+  const allLiteInstances = liteScope.page.getByRole('button', { name: 'Select all instances' });
+  await allLiteInstances.focus();
+  await allLiteInstances.press('Enter');
+  await expect(liteScope.page.getByRole('button', { name: 'Clear instance selection' })).toBeFocused({ timeout: 20000 });
+  await liteScope.page.getByRole('textbox', { name: 'Filter loaded instances' }).fill('#4100');
+  await liteScope.page.getByRole('checkbox', { name: /Lite fixture instance #4100 ·/ }).uncheck();
+  await expect(liteScope.page.getByText('Including 1050 accounts and 4099 instances')).toBeVisible();
+  await liteScope.page.getByRole('button', { name: 'Create backup' }).click();
+  await expect.poll(() => liteScope.submissions).toEqual([{
+    mode: 'selected', lite_site: true, user_ids: liteUsers.map(({ id }) => id),
+    instances: liteInstances.slice(0, -1).map(({ id, user_id }) => ({ id, user_id })),
+  }]);
+  await liteScope.page.close();
 
   const group = sessions(64);
   let releaseInventory;
@@ -103,6 +220,7 @@ try {
     await inventoryReady;
     return route.fulfill({ json: { ...source, sessions: group } });
   } });
+  await expect(page.getByRole('checkbox', { name: /Team #/ })).toHaveCount(0);
   await expect(picker.getByText('Loading sessions…')).toBeVisible();
   if (process.env.CM_TRIAL_SCREENSHOTS) {
     await picker.screenshot({ path: path.join(process.env.CM_TRIAL_SCREENSHOTS, 'hermes-loading-1440.png') });
@@ -125,13 +243,195 @@ try {
   await select.click();
   await expect(clear).toBeVisible();
   assert.deepEqual(submissions, []);
-  await page.getByRole('button', { name: 'Create selected backup' }).click();
+  await page.getByRole('button', { name: 'Create backup' }).click();
   await expect.poll(() => submissions).toEqual([{
     mode: 'selected', user_ids: [], instances: [{ id: 42, user_id: 7 }],
     hermes_sessions: { ...source, session_ids: group.map(({ id }) => id) },
     workspace_directory: { ...source, relative_dir: 'project' },
   }]);
   await page.close();
+
+  for (const [locale, width] of [['en', 1440], ['zh', 390], ['ja', 768], ['ko', 1280], ['de', 390]]) {
+    const zh = locale === 'zh';
+    const team = await open({ locale, width, teamID: 101,
+      backupOptions: (route) => route.fulfill({ json: {
+        users: [{ id: 7, name: 'Trial admin', active_admin: true }],
+        instances: [{ id: 42, user_id: 9, name: 'Standalone instance ' + 'LongName'.repeat(18), type: 'hermes', mode: 'lite', owner_active_admin: false }],
+      } }),
+    });
+    const scope = team.page.getByRole('group', { name: zh ? '备份内容' : 'Backup contents', exact: true });
+    const teamCheckbox = scope.getByRole('checkbox', { name: /#101$/ });
+    const submit = scope.getByRole('button', { name: zh ? '创建备份' : 'Create backup', exact: true });
+    await expect(team.page.getByRole('button', { name: /^(备份团队|Back up team)/ })).toHaveCount(0);
+    await expect(scope.getByRole('radio')).toHaveCount(2);
+    await scope.getByRole('checkbox', { name: /Standalone instance/ }).check();
+    await expect(submit).toBeDisabled();
+    await teamCheckbox.focus();
+    await team.page.keyboard.press('Space');
+    await expect(teamCheckbox).toBeChecked();
+    await expect(submit).toBeEnabled();
+    await scope.getByRole('checkbox', { name: /Trial admin/ }).check();
+    assert.deepEqual(team.submissions, []);
+    assert.deepEqual(team.teamSubmissions, []);
+    assert.ok(await team.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `team backup scope overflow at ${locale}/${width}`);
+    if (process.env.CM_TRIAL_SCREENSHOTS) {
+      await scope.screenshot({ path: path.join(process.env.CM_TRIAL_SCREENSHOTS, `team-backup-${locale}-${width}.png`) });
+    }
+    await submit.press('Enter');
+    await expect.poll(() => team.submissions).toEqual([{
+      mode: 'selected', team_id: 101, user_ids: [7], instances: [{ id: 42, user_id: 9 }],
+    }]);
+    assert.deepEqual(team.teamSubmissions, []);
+    await expect(team.page.getByRole('button', { name: zh ? '创建备份' : 'Create backup' })).toBeFocused();
+    await team.page.close();
+  }
+
+  const emptyOptions = (route) => route.fulfill({ json: { users: [], instances: [] } });
+  const all = await open({ teamID: 101, backupOptions: emptyOptions });
+  await all.page.getByRole('radio', { name: 'All available content' }).check();
+  await expect(all.page.getByText('Includes team #101')).toBeVisible();
+  await expect(all.page.getByRole('checkbox', { name: 'Team #101' })).toHaveCount(0);
+  await all.page.getByRole('button', { name: 'Create backup', exact: true }).click();
+  await expect.poll(() => all.submissions).toEqual([{ mode: 'all', team_id: 101 }]);
+  assert.deepEqual(all.teamSubmissions, []);
+  await all.page.close();
+
+  const teamOnly = await open({ teamID: 101, backupOptions: emptyOptions });
+  await teamOnly.page.getByRole('checkbox', { name: 'Team #101' }).check();
+  await teamOnly.page.getByRole('button', { name: 'Create backup', exact: true }).click();
+  await expect.poll(() => teamOnly.submissions).toEqual([{ mode: 'selected', team_id: 101, user_ids: [], instances: [] }]);
+  assert.deepEqual(teamOnly.teamSubmissions, []);
+  await teamOnly.page.close();
+
+  for (const [locale, width, allTeams] of [['en', 1440, false], ['zh', 390, true], ['ja', 768, false], ['ko', 1280, true], ['de', 390, false]]) {
+    const teamIDs = [101, 102, 103, 104];
+    const { page: teamsPage, submissions: teamSelections } = await open({ locale, width, teamIDs, backupOptions: emptyOptions });
+    const zh = locale === 'zh';
+    if (allTeams) {
+      await teamsPage.getByRole('radio', { name: scopeNames[locale][0], exact: true }).check();
+      await expect(teamsPage.getByText(/#104\b/)).toBeVisible();
+    } else {
+      const first = teamsPage.getByRole('checkbox', { name: /#101$/ });
+      await first.focus();
+      await teamsPage.keyboard.press('Space');
+      await expect(first).toBeChecked();
+      await teamsPage.getByRole('checkbox', { name: /#103$/ }).check();
+      await expect(teamsPage.getByRole('checkbox', { name: /#102$/ })).not.toBeChecked();
+    }
+    assert.ok(await teamsPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `multi-team scope overflow at ${locale}/${width}`);
+    if (process.env.CM_TRIAL_SCREENSHOTS) {
+      await teamsPage.getByRole('group', { name: zh ? '备份内容' : 'Backup contents', exact: true })
+        .screenshot({ path: path.join(process.env.CM_TRIAL_SCREENSHOTS, `multi-team-${locale}-${width}.png`) });
+    }
+    await teamsPage.getByRole('button', { name: zh ? '创建备份' : 'Create backup', exact: true }).click();
+    await expect.poll(() => teamSelections).toEqual([allTeams
+      ? { mode: 'all', team_ids: teamIDs }
+      : { mode: 'selected', team_ids: [101, 103], user_ids: [], instances: [] }]);
+    await teamsPage.close();
+  }
+
+  for (const [locale, width] of [['en', 1440], ['zh', 390], ['ja', 768], ['ko', 1280], ['de', 390]]) {
+    const zh = locale === 'zh';
+    const fixture = await open({ locale, width, gateway: true, teamID: 101, backupOptions: emptyOptions });
+    const { page, submissions } = fixture;
+    const scope = page.getByRole('group', { name: zh ? '备份内容' : 'Backup contents', exact: true });
+    const gateway = scope.getByRole('checkbox', { name: zh ? 'AI 网关' : 'AI Gateway' });
+    const submit = scope.getByRole('button', { name: zh ? '创建备份' : 'Create backup', exact: true });
+    await expect(submit).toBeDisabled();
+    await gateway.focus();
+    await page.keyboard.press('Space');
+    await expect(gateway).toBeChecked();
+    await expect(submit).toBeEnabled();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `Gateway backup scope overflow at ${locale}/${width}`);
+    if (locale === 'zh') {
+      await scope.getByRole('checkbox', { name: /#101$/ }).check();
+    }
+    if (locale === 'en') {
+      await scope.getByRole('radio', { name: 'All available content' }).check();
+      await expect(scope.getByText('Includes AI Gateway')).toBeVisible();
+    }
+    if (process.env.CM_TRIAL_SCREENSHOTS) {
+      await scope.screenshot({ path: path.join(process.env.CM_TRIAL_SCREENSHOTS, `gateway-backup-${locale}-${width}.png`) });
+    }
+    await submit.press('Enter');
+    const expected = locale === 'en' ? { mode: 'all', team_id: 101, ai_gateway: true }
+      : { mode: 'selected', ...(zh && { team_id: 101 }), ai_gateway: true, user_ids: [], instances: [] };
+    await expect.poll(() => submissions).toEqual([expected]);
+    await page.close();
+  }
+
+  for (const [locale, width] of [['en', 1440], ['zh', 390], ['ja', 768], ['ko', 1280], ['de', 390]]) {
+    const zh = locale === 'zh';
+    const { page, submissions } = await open({ locale, width, skillHub: true, gateway: true, teamID: 101, backupOptions: emptyOptions });
+    const scope = page.getByRole('group', { name: zh ? '备份内容' : 'Backup contents', exact: true });
+    const skillHub = scope.getByRole('checkbox', { name: 'Skill Hub', exact: true });
+    const submit = scope.getByRole('button', { name: zh ? '创建备份' : 'Create backup', exact: true });
+    await expect(submit).toBeDisabled();
+    await skillHub.focus();
+    await page.keyboard.press('Space');
+    await expect(skillHub).toBeChecked();
+    await expect(submit).toBeEnabled();
+    if (zh) {
+      await scope.getByRole('checkbox', { name: /#101$/ }).check();
+      await scope.getByRole('checkbox', { name: 'AI 网关' }).check();
+    }
+    if (locale === 'en') {
+      await scope.getByRole('radio', { name: 'All available content' }).check();
+      await expect(scope.getByText('Includes Skill Hub')).toBeVisible();
+    }
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `Skill Hub scope overflow at ${locale}/${width}`);
+    if (process.env.CM_TRIAL_SCREENSHOTS) {
+      await scope.screenshot({ path: path.join(process.env.CM_TRIAL_SCREENSHOTS, `skill-hub-backup-${locale}-${width}.png`) });
+    }
+    await submit.press('Enter');
+    const expected = locale === 'en' ? { mode: 'all', team_id: 101, ai_gateway: true, skill_hub: true }
+      : { mode: 'selected', ...(zh && { team_id: 101, ai_gateway: true }), skill_hub: true, user_ids: [], instances: [] };
+    await expect.poll(() => submissions).toEqual([expected]);
+    await page.close();
+  }
+
+  for (const [locale, width, label] of [
+    ['en', 1440, 'Platform resources'], ['zh', 390, '平台资源管理'],
+    ['ja', 768, 'プラットフォームリソース'], ['ko', 1280, '플랫폼 리소스'], ['de', 390, 'Plattformressourcen'],
+  ]) {
+    const zh = locale === 'zh';
+    const { page, submissions } = await open({ locale, width, resources: true, skillHub: true, gateway: true, teamID: 101, backupOptions: emptyOptions });
+    const scope = page.getByRole('group', { name: zh ? '备份内容' : 'Backup contents', exact: true });
+    const resource = scope.getByRole('checkbox', { name: label, exact: true });
+    const submit = scope.getByRole('button', { name: zh ? '创建备份' : 'Create backup', exact: true });
+    await expect(submit).toBeDisabled();
+    await resource.focus();
+    await page.keyboard.press('Space');
+    await expect(resource).toBeChecked();
+    await expect(submit).toBeEnabled();
+    if (zh) {
+      await scope.getByRole('checkbox', { name: /#101$/ }).check();
+      await scope.getByRole('checkbox', { name: 'Skill Hub' }).check();
+    }
+    if (locale === 'en') {
+      await scope.getByRole('radio', { name: 'All available content' }).check();
+      await expect(scope.getByText('Includes platform resources')).toBeVisible();
+    }
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `Platform resources scope overflow at ${locale}/${width}`);
+    if (process.env.CM_TRIAL_SCREENSHOTS) {
+      await scope.screenshot({ path: path.join(process.env.CM_TRIAL_SCREENSHOTS, `resources-backup-${locale}-${width}.png`) });
+    }
+    await submit.press('Enter');
+    const expected = locale === 'en' ? { mode: 'all', team_id: 101, ai_gateway: true, skill_hub: true, resources: true }
+      : { mode: 'selected', ...(zh && { team_id: 101, skill_hub: true }), resources: true, user_ids: [], instances: [] };
+    await expect.poll(() => submissions).toEqual([expected]);
+    await page.close();
+  }
+
+  let optionAttempts = 0;
+  const retryTeam = await open({ teamID: 101, width: 390, backupOptions: (route) =>
+    ++optionAttempts === 1 ? route.fulfill({ status: 503, json: {} }) : emptyOptions(route),
+  });
+  await expect(retryTeam.page.getByRole('alert').filter({ hasText: 'Cannot load available content.' })).toBeVisible();
+  await expect(retryTeam.page.getByRole('button', { name: 'Create backup', exact: true })).toBeDisabled();
+  await retryTeam.page.getByRole('button', { name: 'Retry', exact: true }).click();
+  await expect(retryTeam.page.getByRole('checkbox', { name: 'Team #101' })).toBeVisible();
+  await retryTeam.page.close();
 
   let nativeInventoryRequests = 0;
   const native = await open({ runtime: 'opencode', mode: 'pro', width: 1280, history: (route) => {
@@ -154,7 +454,7 @@ try {
       path: path.join(process.env.CM_TRIAL_SCREENSHOTS, 'opencode-1280.png'),
     });
   }
-  await native.page.getByRole('button', { name: 'Create selected backup' }).click();
+  await native.page.getByRole('button', { name: 'Create backup' }).click();
   await expect.poll(() => native.submissions).toEqual([{
     mode: 'selected', user_ids: [], instances: [{ id: 42, user_id: 7 }],
     native_sessions: { ...source, runtime: 'opencode', session_ids: ['ses_parent', 'ses_child'] },
@@ -172,7 +472,7 @@ try {
       path: path.join(process.env.CM_TRIAL_SCREENSHOTS, 'openclaw-768.png'),
     });
   }
-  await openClaw.page.getByRole('button', { name: 'Create selected backup' }).click();
+  await openClaw.page.getByRole('button', { name: 'Create backup' }).click();
   await expect.poll(() => openClaw.submissions).toEqual([{
     mode: 'selected', user_ids: [], instances: [{ id: 42, user_id: 7 }],
     native_sessions: { ...source, runtime: 'openclaw', session_ids: ['main:original', 'work:original'] },
@@ -203,7 +503,7 @@ try {
   if (process.env.CM_TRIAL_SCREENSHOTS) {
     await deepSeek.picker.screenshot({ path: path.join(process.env.CM_TRIAL_SCREENSHOTS, 'deepseek-harness-390.png') });
   }
-  await deepSeek.page.getByRole('button', { name: 'Create selected backup' }).click();
+  await deepSeek.page.getByRole('button', { name: 'Create backup' }).click();
   await expect.poll(() => deepSeek.submissions).toEqual([{
     mode: 'selected', user_ids: [], instances: [{ id: 42, user_id: 7 }],
     native_sessions: { ...source, runtime: 'deepseek-harness', session_ids: deepSeekIDs },
@@ -269,7 +569,7 @@ try {
   await clearAccounts.click();
   await expect(bulk.page.getByText('Including 2 accounts and 2 instances')).toBeVisible();
   await bulk.page.getByRole('checkbox', { name: /Fixture two/ }).uncheck();
-  await bulk.page.getByRole('button', { name: 'Create selected backup' }).click();
+  await bulk.page.getByRole('button', { name: 'Create backup' }).click();
   await expect.poll(() => bulk.submissions).toEqual([{
     mode: 'selected', user_ids: [], instances: [{ id: 42, user_id: 7 }],
   }]);
@@ -340,7 +640,7 @@ try {
       return route.fulfill({ status: 404, json: {} });
     });
     await page.goto(origin + fixture);
-    const input = page.getByLabel(zh ? '试行备份 ID' : 'Trial backup ID');
+    const input = page.getByLabel(zh ? '备份 ID' : 'Backup ID');
     const check = page.getByRole('button', { name: zh ? '检查此备份' : 'Check this backup', exact: true });
     const results = page.getByRole('region', { name: zh ? '实例启动前置检查' : 'Instance startup checks' });
     await expect(results).toHaveCount(0);
@@ -361,6 +661,22 @@ try {
     await expect(details).toBeFocused();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `restore startup table overflow at ${locale}/${width}`);
     if (process.env.CM_TRIAL_SCREENSHOTS) await page.screenshot({ path: path.join(process.env.CM_TRIAL_SCREENSHOTS, `startup-checks-${locale}-${width}.png`) });
+    if (zh) {
+      const summary = results.getByRole('group', { name: '检查汇总' });
+      await expect(summary.getByText('需处理 1')).toBeVisible();
+      await expect(summary.getByText('待核对 1')).toBeVisible();
+      const reason = results.getByRole('combobox', { name: '检查项' });
+      await reason.click();
+      await page.getByRole('option', { name: 'Pro 镜像指向 Lite (1)' }).click();
+      await expect(details).toBeVisible();
+      await expect(results.getByText('OpenCode Lite')).toHaveCount(0);
+      const runtime = results.getByRole('combobox', { name: '运行类型' });
+      await runtime.click();
+      await page.getByRole('option', { name: 'OpenCode (1)' }).click();
+      await expect(details).toHaveCount(0);
+      await expect(results.getByText('OpenCode Lite')).toBeVisible();
+      await expect(reason).toHaveText('全部检查结果 (1)');
+    }
     failInspection = true;
     await check.click();
     await expect(results).toHaveCount(0);
@@ -427,12 +743,12 @@ try {
   });
   await activationPage.route('**/login?restored=1', (route) => route.fulfill({ contentType: 'text/html', body: '<title>Login</title>' }));
   await activationPage.goto(origin + fixture);
-  await activationPage.getByLabel('Trial backup ID').fill(backupID);
+  await activationPage.getByLabel('Backup ID').fill(backupID);
   const restoreButton = activationPage.getByRole('button', { name: 'Restore and enable isolated runtime', exact: true });
   await expect(restoreButton).toBeEnabled();
   await restoreButton.focus();
   await activationPage.keyboard.press('Enter');
-  await expect(activationPage.getByText(/Task .* running/)).toBeVisible();
+  await expect(activationPage.getByRole('status').filter({ hasText: 'Restore task' }).getByText('Running', { exact: true })).toBeVisible();
   const activation = activationPage.getByRole('button', { name: 'Enable isolated runtime', exact: true });
   await expect(activation).toHaveCount(0);
   restore = completedRestore;
@@ -442,7 +758,133 @@ try {
     localStorage.getItem('access_token'), localStorage.getItem('refresh_token'),
   ]), [null, null]);
   await activationPage.close();
-  console.log('Trial backup selection, workspace payload, keyboard, locale layouts and isolated runtime activation passed');
+
+  for (const [width, locale] of [[1440, 'zh'], [1280, 'en'], [768, 'de'], [390, 'zh'], [390, 'ja'], [390, 'ko']]) {
+    const resetPage = await browser.newPage({ viewport: { width, height: 900 } });
+    const chinese = locale === 'zh';
+    const backupInput = resetPage.getByLabel(chinese ? '备份 ID' : 'Backup ID');
+    const resetButton = resetPage.getByRole('button', { name: chinese ? '清空隔离恢复数据' : 'Clear isolated restore data', exact: true });
+    const confirmation = resetPage.getByRole('dialog');
+    let task = width === 1440 ? { ...completedRestore, counts: { users: 1103, instances: 4202 } }
+      : { ...completedRestore, status: 'failed', stage: 'restore', error: 'restore_target_conflict' };
+    let pendingReset = false;
+    let calls = 0;
+    let pendingReadiness;
+    const nextBackupID = 'a'.repeat(32);
+    const nextDigest = 'b'.repeat(64);
+    const sourcePlacement = { cluster: 'source', namespace: 'cm-drill-source', artifact_claim: 'backup-export' };
+    const targetPlacement = { cluster: 'target', namespace: targetNamespace, artifact_claim: 'backup-import' };
+    await resetPage.addInitScript((value) => localStorage.setItem('clawmanager_locale', value), locale);
+    await resetPage.route('**/api/v1/admin/system-backup/trial/**', async (route) => {
+      switch (new URL(route.request().url()).pathname.split('/').at(-1)) {
+        case 'readiness':
+          await pendingReadiness;
+          return route.fulfill({ json: { missing: ['trial_environment_source'], restore_missing: [], reset_pending: pendingReset,
+            import_available: true, environment: {
+              state: 'prepared', profile: { side: 'target', revision: 'fixture',
+                source: { ...sourcePlacement, lite_site_snapshot_uid: 'fixture' },
+                target: { ...targetPlacement, runtime_activation: { deployment: 'manager', uid: 'fixture', container: 'app' } } },
+          } } });
+        case 'task':
+          return route.fulfill({ json: { task } });
+        case 'import':
+          return route.fulfill({ json: { kind: 'clawmanager.trial-restore-handoff.v1', backup_id: nextBackupID,
+            ciphertext_sha256: nextDigest, source: sourcePlacement, target: targetPlacement } });
+        case 'preflight':
+          if (new URL(route.request().url()).pathname.split('/').at(-2) === backupID) {
+            return route.fulfill({ status: 503, json: {} });
+          }
+          assert.equal(new URL(route.request().url()).pathname.split('/').at(-2), nextBackupID);
+          return route.fulfill({ json: { backup_id: nextBackupID, readback_verified: true,
+            ciphertext_sha256: nextDigest, counts: { users: 4, instances: 3 } } });
+        case 'reset-restore':
+          assert.deepEqual(route.request().postDataJSON(), { revision: 'fixture' });
+          calls += 1;
+          task = { id: String(4 + calls).repeat(32), operation: 'reset_restore', status: 'running', stage: 'reset_restore' };
+          return route.fulfill({ status: 202, json: task });
+        default:
+          return route.fulfill({ status: 404, json: {} });
+      }
+    });
+    await resetPage.goto(origin + fixture);
+    await backupInput.fill(backupID);
+    if (width === 1440) {
+      const enable = resetPage.getByRole('button', { name: '启用隔离运行入口', exact: true });
+      await expect(enable).toBeVisible();
+      await expect(resetPage.getByText('数据已恢复', { exact: true })).toBeVisible();
+      const requestError = resetPage.getByText('请求失败，请检查就绪状态后重试。', { exact: true });
+      await resetPage.getByRole('button', { name: '检查此备份', exact: true }).click();
+      await expect(requestError).toBeVisible();
+      await backupInput.fill(nextBackupID);
+      await expect(enable).toHaveCount(0);
+      await expect(resetPage.getByText(completedRestore.id, { exact: true })).toHaveCount(0);
+      await expect(requestError).toHaveCount(0);
+      const { promise, resolve } = Promise.withResolvers();
+      pendingReadiness = promise;
+      await resetPage.getByRole('button', { name: '检查环境就绪状态', exact: true }).click();
+      try {
+        await expect(resetPage.getByText('正在检查当前环境…', { exact: true })).toBeVisible();
+        await expect(resetPage.getByRole('button', { name: '创建备份', exact: true })).toHaveCount(0);
+        await expect(resetPage.getByText(completedRestore.id, { exact: true })).toHaveCount(0);
+      } finally {
+        resolve();
+      }
+      await expect(resetButton).toBeEnabled();
+      await backupInput.fill(backupID);
+      await expect(enable).toBeVisible();
+    }
+    await resetButton.focus();
+    await resetPage.keyboard.press('Enter');
+    await expect(confirmation.getByRole('button', { name: chinese ? '取消' : 'Cancel' })).toBeFocused();
+    assert.ok(await confirmation.evaluate((dialog) => dialog.getBoundingClientRect().width <= window.innerWidth));
+    await resetPage.keyboard.press('Escape');
+    await expect(resetButton).toBeFocused();
+    assert.equal(calls, 0);
+    await expect(backupInput).toHaveValue(backupID);
+    await resetButton.click();
+    await confirmation.getByRole('button', { name: chinese ? '清空恢复数据' : 'Clear restored data', exact: true }).click();
+    await expect(resetPage.getByRole('button', { name: chinese ? '正在清空恢复数据…' : 'Clearing restored data…' })).toBeDisabled();
+    await expect(backupInput).toHaveValue(backupID);
+    if (width === 1440) {
+      pendingReset = true;
+      task = { ...task, status: 'failed', error: 'workspace_files' };
+      const resume = resetPage.getByRole('button', { name: '继续清空恢复数据', exact: true });
+      await expect(resume).toBeEnabled();
+      await expect(resetPage.getByRole('button', { name: '检查此备份', exact: true })).toBeDisabled();
+      await expect(resetPage.getByRole('button', { name: '恢复并启用隔离运行', exact: true })).toBeDisabled();
+      await expect(backupInput).toHaveValue(backupID);
+      await resume.click();
+      await confirmation.getByRole('button', { name: '清空恢复数据', exact: true }).click();
+      await expect(resetPage.getByRole('button', { name: '正在清空恢复数据…' })).toBeDisabled();
+      pendingReset = false;
+    }
+    task = { ...task, status: 'succeeded', stage: 'done' };
+    await expect(backupInput).toHaveValue('');
+    const resetNotice = resetPage.getByText(chinese ? '隔离恢复数据已清空，可以选择备份重新恢复。' : 'Isolated restore data cleared. Select a backup to restore.');
+    const resetTaskReceipt = resetPage.getByText(task.id, { exact: true });
+    await expect(resetNotice).toBeVisible();
+    await expect(resetTaskReceipt).toHaveCount(0);
+    const deliveryInput = resetPage.locator('input[type="file"][accept=".tar,application/x-tar"]');
+    await deliveryInput.setInputFiles({ name: 'new-backup.tar', mimeType: 'application/x-tar', buffer: Buffer.from('fixture') });
+    await expect(backupInput).toHaveValue(nextBackupID);
+    await expect(resetNotice).toHaveCount(0);
+    const importNotice = resetPage.getByText(chinese ? '原件已到目标导入卷，请检查此备份。' :
+      'The original files are on the target import volume. Run the backup check.', { exact: true });
+    await expect(importNotice).toBeVisible();
+    await resetPage.getByRole('button', { name: chinese ? '检查此备份' : 'Check this backup', exact: true }).click();
+    await expect(resetPage.getByText(nextDigest, { exact: true })).toBeVisible();
+    await expect(resetPage.getByText(chinese ? '4 个用户 · 3 个实例' : '4 users · 3 instances', { exact: true })).toBeVisible();
+    await expect(importNotice).toHaveCount(0);
+    await expect(resetTaskReceipt).toHaveCount(0);
+    await expect(resetNotice).toHaveCount(0);
+    assert.ok(await resetPage.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+    if (process.env.CM_TRIAL_SCREENSHOTS) {
+      await resetPage.screenshot({ path: path.join(process.env.CM_TRIAL_SCREENSHOTS, `reset-reimport-${locale}-${width}.png`) });
+    }
+    assert.equal(calls, width === 1440 ? 2 : 1);
+    await resetPage.close();
+  }
+  console.log('Trial backup selection, workspace payload, keyboard, locale layouts, isolated runtime activation, and trial reset passed');
 } finally {
   try { await browser?.close(); } finally { await server.close(); }
 }

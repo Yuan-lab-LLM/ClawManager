@@ -6,12 +6,14 @@ import (
 )
 
 func validateSnapshot(s Snapshot) error {
-	if s.Version != Version {
+	if s.Version != Version && s.Version != TeamVersion {
 		return ErrSchema
 	}
 	seen := map[string]bool{}
 	for _, t := range s.Tables {
-		if trialColumns[t.Name] == "" || seen[t.Name] || t.Engine != "InnoDB" || len(t.Columns) == 0 || len(t.PrimaryKey) == 0 {
+		if (trialColumns[t.Name] == "" && !isTrialCatalogTable(t.Name) &&
+			(s.Version != TeamVersion || trialTeamColumns[t.Name] == "")) ||
+			seen[t.Name] || t.Engine != "InnoDB" || len(t.Columns) == 0 || len(t.PrimaryKey) == 0 {
 			return ErrSchema
 		}
 		seen[t.Name] = true

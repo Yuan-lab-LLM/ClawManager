@@ -34,6 +34,7 @@ type trialEnvironment struct {
 }
 
 type trialPlacement struct {
+	LiteSiteSnapshotUID   string                  `json:"lite_site_snapshot_uid,omitempty"`
 	Cluster               string                  `json:"cluster"`
 	Namespace             string                  `json:"namespace"`
 	Image                 string                  `json:"image"`
@@ -52,6 +53,16 @@ type trialPlacement struct {
 	HermesHistory         *trialHermesPlacement   `json:"hermes_history,omitempty"`
 	NativeHistory         *trialNativePlacement   `json:"native_history,omitempty"`
 	WorkspaceFiles        *workspaceSource        `json:"workspace_files,omitempty"`
+	TeamBackup            *teamBackupSource       `json:"team_backup,omitempty"`
+	TeamBackups           []teamBackupSource      `json:"team_backups,omitempty"`
+	AIGatewayBackup       bool                    `json:"ai_gateway_backup,omitempty"`
+	SkillHubBackup        bool                    `json:"skill_hub_backup,omitempty"`
+	ResourcesBackup       bool                    `json:"resources_backup,omitempty"`
+	OpenClawConfigBackup  bool                    `json:"openclaw_config_backup,omitempty"`
+	SiteSettingsBackup    bool                    `json:"site_settings_backup,omitempty"`
+	SkillHubClaim         string                  `json:"skill_hub_claim,omitempty"`
+	TeamRedisSecret       string                  `json:"team_redis_secret,omitempty"`
+	TeamManagerService    string                  `json:"team_manager_service,omitempty"`
 }
 
 type trialHermesPlacement struct {
@@ -96,7 +107,7 @@ func (p trialPlacement) valid() bool {
 		}
 	}
 	for _, optional := range []string{p.ArtifactStorageClass, p.WorkspaceClaim, p.WorkspaceStorageClass, p.InstanceStorageClass,
-		p.SourceReadSecret, p.RestoreWriteSecret, p.RestoreReadSecret, p.RuntimeSecret} {
+		p.SourceReadSecret, p.RestoreWriteSecret, p.RestoreReadSecret, p.RuntimeSecret, p.TeamRedisSecret} {
 		if optional != "" && len(validation.IsDNS1123Subdomain(optional)) != 0 {
 			return false
 		}
@@ -124,7 +135,7 @@ func (s *Service) environmentProfile() (trialEnvironment, error) {
 		return *s.instanceProfile, nil
 	}
 	var p trialEnvironment
-	raw, err := readSetting(s.value("ENVIRONMENT_PROFILE_FILE"), 16<<10)
+	raw, err := readSetting(s.value("ENVIRONMENT_PROFILE_FILE"), 1<<20)
 	if err != nil {
 		return p, err
 	}
@@ -133,7 +144,10 @@ func (s *Service) environmentProfile() (trialEnvironment, error) {
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&p) != nil || decoder.Decode(new(any)) != io.EOF || !p.Source.valid() || !p.Target.valid() ||
 		!p.Source.validHermesSource() || !p.Source.validNativeSource() || p.Target.HermesHistory != nil || p.Target.NativeHistory != nil ||
-		!p.validProWorkspace() || !p.validInstancePlacements() ||
+		!p.validProWorkspace() || !p.validInstancePlacements() || !p.validTeamBackup() || !p.validLiteSite() || p.Target.AIGatewayBackup ||
+		p.Target.ResourcesBackup || p.Target.OpenClawConfigBackup || p.Target.SiteSettingsBackup ||
+		(p.Source.OpenClawConfigBackup && !p.Source.SkillHubBackup) ||
+		(p.Source.SiteSettingsBackup && !p.Source.ResourcesBackup) || !p.validSkillHubBackup() ||
 		(p.Source.NativeHistory != nil && (p.Target.WorkspaceClaim == "" || p.Target.WorkspaceClaim == p.Target.ArtifactClaim)) ||
 		p.Target.WorkspaceFiles != nil || (p.Source.WorkspaceFiles != nil && !p.Source.WorkspaceFiles.valid(p.Source)) ||
 		len(validation.IsDNS1123Label(p.Revision)) != 0 || (p.Side != "source" && p.Side != "target") ||

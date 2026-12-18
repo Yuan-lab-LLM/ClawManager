@@ -16,8 +16,12 @@ import (
 // C shared volumes use the ordinary layout; Runtime-specific normalized roots
 // need their owning B policy and must not be passed to this verifier.
 func Verify(ctx context.Context, root *os.Root, src io.Reader, limits Limits, preserveOwner bool) (Report, error) {
+	return VerifyWithLayout(ctx, root, src, limits, preserveOwner, "")
+}
+
+func VerifyWithLayout(ctx context.Context, root *os.Root, src io.Reader, limits Limits, preserveOwner bool, layout Layout) (Report, error) {
 	var report Report
-	if root == nil || limits.MaxFiles <= 0 || limits.MaxBytes <= 0 {
+	if root == nil || limits.MaxFiles <= 0 || limits.MaxBytes <= 0 || !layout.executable() || layout.source(root) != nil {
 		return report, ErrArchive
 	}
 	seen := map[string]bool{}
@@ -32,7 +36,7 @@ func Verify(ctx context.Context, root *os.Root, src io.Reader, limits Limits, pr
 		}
 		special := h.Mode & 07000
 		sharedDirectory := h.Typeflag == tar.TypeDir && special == 02000 && preserveOwner && runtime.GOOS == "linux"
-		if !(Layout("")).entry(h) || !(Layout("")).pax(h) || seen[h.Name] || h.Size < 0 || h.Uid < 0 || h.Gid < 0 || (special != 0 && !sharedDirectory) || (h.Name == "." && h.Typeflag != tar.TypeDir) || (h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA && h.Size != 0) {
+		if !layout.entry(h) || !layout.pax(h) || seen[h.Name] || h.Size < 0 || h.Uid < 0 || h.Gid < 0 || (special != 0 && !sharedDirectory) || (h.Name == "." && h.Typeflag != tar.TypeDir) || (h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA && h.Size != 0) {
 			return report, ErrArchive
 		}
 		seen[h.Name] = true
@@ -58,7 +62,7 @@ func Verify(ctx context.Context, root *os.Root, src io.Reader, limits Limits, pr
 		}
 		// Reject unsupported target ACLs/capabilities/mount crossings as the
 		// original ordinary-layout collector does; do not bless extra authority.
-		if _, e := archiveMetadata(root, h.Name, ""); e != nil {
+		if attrs, e := archiveMetadata(root, h.Name, layout); e != nil || attrs[wineDOSPAX] != h.PAXRecords[wineDOSPAX] {
 			return report, ErrArchive
 		}
 		actual, e := tar.FileInfoHeader(info, "")

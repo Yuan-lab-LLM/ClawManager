@@ -174,7 +174,7 @@ type capturePredicate struct {
 	args   []any
 }
 
-func captureRows(ctx context.Context, db *sql.DB, limits Limits, check func(*sql.Conn) error, readCatalog func(context.Context, queryer, func() error) ([]Table, error), predicates map[string]capturePredicate) (Snapshot, error) {
+func captureRows(ctx context.Context, db *sql.DB, limits Limits, check func(*sql.Conn) error, readCatalog func(context.Context, *sql.Tx, func() error) ([]Table, error), predicates map[string]capturePredicate) (Snapshot, error) {
 	if sourceReadGuard(ctx, nil) != nil {
 		return Snapshot{}, ErrIsolation
 	}

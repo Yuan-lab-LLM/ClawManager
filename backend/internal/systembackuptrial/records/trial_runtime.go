@@ -39,7 +39,7 @@ func VerifyRestoredTrial(ctx context.Context, reader *sql.DB, target DrillTarget
 	if err != nil {
 		return err
 	}
-	plan.trialSeeds, err = captureTrialSeeds(ctx, tx, catalog)
+	plan.trialSeeds, err = captureTrialSeeds(ctx, tx, catalog, len(placement.teamPlacements()) != 0, trialCatalogContent(source))
 	if err != nil {
 		return err
 	}

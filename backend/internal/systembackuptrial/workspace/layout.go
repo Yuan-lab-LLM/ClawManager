@@ -19,6 +19,7 @@ const WorkBuddyWineV1 Layout = "workbuddy-lite-wine.v1"
 // The UID identity contract registers the instance root, with HOME under home/.
 const WorkBuddyInstanceWineV1 Layout = "workbuddy-lite-instance-wine.v1"
 const DeepSeekHarnessV1 Layout = "deepseek-harness-node-modules.v1"
+const DeepSeekHarnessInstanceV1 Layout = "deepseek-harness-lite-instance.v1"
 const deepSeekModules = ".dsh/profiles/node_modules"
 const deepSeekImage = "/usr/local/lib/node_modules/@deepseek-ai/dsh"
 
@@ -60,7 +61,14 @@ func (l Layout) winePath(p string) string {
 	}
 	return p
 }
-func (l Layout) Known() bool      { return l == "" || l.wine() || l == DeepSeekHarnessV1 }
+func (l Layout) deepSeek() bool { return l == DeepSeekHarnessV1 || l == DeepSeekHarnessInstanceV1 }
+func (l Layout) deepSeekPath(p string) string {
+	if l == DeepSeekHarnessInstanceV1 {
+		return "home/" + p
+	}
+	return p
+}
+func (l Layout) Known() bool      { return l == "" || l.wine() || l.deepSeek() }
 func (l Layout) executable() bool { return l.Known() && (l == "" || runtime.GOOS == "linux") }
 func (l Layout) name(s string) bool {
 	return validName(s) || (l.wine() && (s == l.winePath(wineC) || s == l.winePath(wineZ)))
@@ -77,8 +85,16 @@ func (l Layout) entry(h *tar.Header) bool {
 			return h.Typeflag == tar.TypeSymlink && h.Linkname == "/" && h.Size == 0
 		}
 	}
-	if l == DeepSeekHarnessV1 && h.Typeflag == tar.TypeSymlink && path.IsAbs(h.Linkname) {
-		return h.Size == 0 && deepSeekLink(h.Name, h.Linkname)
+	if l.deepSeek() && h.Typeflag == tar.TypeSymlink && path.IsAbs(h.Linkname) {
+		name := h.Name
+		if l == DeepSeekHarnessInstanceV1 {
+			var inside bool
+			name, inside = strings.CutPrefix(name, "home/")
+			if !inside {
+				return false
+			}
+		}
+		return h.Size == 0 && deepSeekLink(name, h.Linkname)
 	}
 	return h.Typeflag != tar.TypeSymlink || validLink(h.Name, h.Linkname)
 }
@@ -105,14 +121,20 @@ func deepSeekLink(name, target string) bool {
 }
 
 func (l Layout) deepSeekData(root *os.Root) error {
-	if l != DeepSeekHarnessV1 {
+	if !l.deepSeek() {
 		return nil
 	}
-	if _, e := root.Lstat(".dsh"); os.IsNotExist(e) {
-		return nil
+	if l == DeepSeekHarnessInstanceV1 {
+		home, e := root.Lstat("home")
+		if os.IsNotExist(e) {
+			return nil
+		}
+		if e != nil || !home.IsDir() {
+			return ErrArchive
+		}
 	}
 	for _, name := range []string{".dsh", ".dsh/profiles", deepSeekModules} {
-		info, e := root.Lstat(name)
+		info, e := root.Lstat(l.deepSeekPath(name))
 		if os.IsNotExist(e) {
 			return nil
 		} // A not-yet-initialized profile is valid.

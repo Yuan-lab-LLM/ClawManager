@@ -60,7 +60,18 @@ func (s *Service) checkInstanceStarts(ctx context.Context, bundle restoredArtifa
 		}
 	}
 	claims := registeredStartClaims(profile)
-	models := s.checkTargetModelCatalog(ctx)
+	members := domain.TrialTeamInstanceIDs(bundle.snapshot)
+	var ordinaryModels restoreStartCheck
+	modelCount, archived := bundle.manifest.Counts["llm_models"]
+	if archived {
+		ordinaryModels = restoreStartCheck{"models_from_backup", "verify"}
+		if modelCount == 0 {
+			ordinaryModels = restoreStartCheck{"models_missing", "attention"}
+		}
+	} else if len(members) < len(instances) {
+		ordinaryModels = s.checkTargetModelCatalog(ctx, 0)
+	}
+	teamModels := make(map[int64]restoreStartCheck)
 	agents := archivedOpenClawAgents(bundle)
 	pools := make(map[string]restorePoolObservation)
 	storage := make(map[string]restoreStartCheck)
@@ -94,7 +105,18 @@ func (s *Service) checkInstanceStarts(ctx context.Context, bundle restoredArtifa
 			volume = checkRestoreStartVolume(ctx, volumes, claim, expectedClass, mode)
 			storage[key] = volume
 		}
-		checks := []restoreStartCheck{start, volume, models}
+		model := ordinaryModels
+		if members[row["id"].String()] && !archived {
+			owner, _ := strconv.ParseInt(row["user_id"].String(), 10, 64)
+			var found bool
+			model, found = teamModels[owner]
+			if !found {
+				// Team owners need their own model access on the target.
+				model = s.checkTargetModelCatalog(ctx, owner)
+				teamModels[owner] = model
+			}
+		}
+		checks := []restoreStartCheck{start, volume, model}
 		if mode == "lite" && target.RuntimeActivation != nil && !target.RuntimeActivation.EnableRuntimePools {
 			checks = append(checks, restoreStartCheck{"pool_scheduler_disabled", "attention"})
 		}
@@ -201,7 +223,7 @@ func checkRestoreStartVolume(ctx context.Context, client coreclient.PersistentVo
 	}
 }
 
-func (s *Service) checkTargetModelCatalog(ctx context.Context) restoreStartCheck {
+func (s *Service) checkTargetModelCatalog(ctx context.Context, teamOwner int64) restoreStartCheck {
 	unknown := restoreStartCheck{"models_unverified", "verify"}
 	pool, database, err := s.database("RESTORE_READ")
 	if err != nil {
@@ -216,12 +238,17 @@ func (s *Service) checkTargetModelCatalog(ctx context.Context) restoreStartCheck
 	// Only the registered restore reader is used. The management instance's
 	// active models and the archived source account's current catalog can differ.
 	err = pool.QueryRowContext(ctx, `SELECT DATABASE(), @@server_uuid,
-		EXISTS(SELECT 1 FROM llm_models WHERE is_active = 1)`).Scan(&actual, &uuid, &active)
+		EXISTS(SELECT 1 FROM llm_models m WHERE m.is_active=1 AND (?=0 OR m.visibility_scope='all'
+			OR (m.visibility_scope='selected_users' AND EXISTS(SELECT 1 FROM llm_model_user_grants g WHERE g.model_id=m.id AND g.user_id=?))))`,
+		teamOwner, teamOwner).Scan(&actual, &uuid, &active)
 	if err != nil || actual != database || uuid != s.value("RESTORE_UUID") {
 		return unknown
 	}
 	if !active {
 		return restoreStartCheck{"models_missing", "attention"}
+	}
+	if teamOwner > 0 {
+		return restoreStartCheck{"team_model_available", "ready"}
 	}
 	return restoreStartCheck{"model_access_unverified", "verify"}
 }

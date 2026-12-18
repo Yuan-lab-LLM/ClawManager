@@ -93,9 +93,9 @@ func (v *CapturedArchiveValidator) Finish() error {
 			}
 		}
 	}
-	if v.layout == DeepSeekHarnessV1 {
+	if v.layout.deepSeek() {
 		for _, directory := range []string{".dsh", ".dsh/profiles", deepSeekModules} {
-			if kind, exists := v.seen[directory]; exists && kind != tar.TypeDir {
+			if kind, exists := v.seen[v.layout.deepSeekPath(directory)]; exists && kind != tar.TypeDir {
 				return ErrArchive
 			}
 		}

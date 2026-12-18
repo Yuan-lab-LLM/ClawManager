@@ -162,7 +162,7 @@ async function prepareEnvironment(page, panel, initial, expected, origin, timeou
     }, { timeout });
     async function activate() {
       if (initial.environment.state !== 'waiting') return;
-      const button = panel.getByRole('button', { name: /^(准备试行环境|Prepare trial environment)$/ });
+      const button = panel.getByRole('button', { name: /^(准备备份环境|Prepare backup environment)$/ });
       const [response] = await Promise.all([
         page.waitForResponse((item) => observe(item, origin, 'POST', trialPath + '/environment/prepare'), { timeout }),
         button.click({ timeout }),
@@ -315,7 +315,7 @@ try {
   ]);
   requireThat(ready.ok());
   let checks = await ready.json();
-  const panel = page.getByRole('region', { name: /^(备份（试行版）|Backup \(trial\))$/ });
+  const panel = page.getByRole('region', { name: /^(备份与恢复|Backup and restore)$/ });
   if (expectedProfile) {
     step = 'prepare_environment';
     checks = await prepareEnvironment(page, panel, checks, expectedProfile, origin.origin, timeout);
@@ -324,12 +324,17 @@ try {
   requireThat((checks.missing === null || Array.isArray(checks.missing)) &&
     (checks.restore_missing === null || Array.isArray(checks.restore_missing)));
   requireThat((captureOnly || !checks.restore_missing?.length) && (replay || !checks.missing?.length));
-  const input = panel.getByLabel(/^(试行备份 ID|Trial backup ID)$/);
+  const input = panel.getByLabel(/^(备份 ID|Backup ID)$/);
   const success = panel.getByRole('status').getByText(/· (成功 · 已完成|succeeded · done)$/);
   if (!replay) {
     step = 'backup_or_readback';
     receipt.backup = {};
-    let control = panel.getByRole('button', { name: /^(创建试行备份|Create trial backup)$/ });
+    let control = panel.getByRole('button', { name: /^(创建备份|Create backup)$/ });
+    if (!chosen && checks.environment?.profile?.side === 'source') {
+      await control.click({ timeout });
+      control = panel.getByRole('group', { name: /^(备份内容|Backup contents)$/ })
+        .getByRole('button', { name: /^(创建备份|Create backup)$/ });
+    }
     if (chosen) {
       step = 'select_backup_scope';
       control = await chooseBackupSelection(panel, chosen.selection, expectedProfile, timeout);
@@ -382,7 +387,8 @@ try {
       trialPath + '/backups/' + id + '/restore', origin.origin, timeout, receipt.restore, required);
     requireThat(receipt.restore.backup_id === id && receipt.restore.task_id !== id);
     if (reference) confirmBackup(reference, receipt.restore);
-    await panel.getByRole('status').getByText(receipt.restore.task_id, { exact: true }).waitFor({ timeout });
+    await panel.getByText(/^(任务编号与校验信息|Task ID and verification)$/).click();
+    await panel.getByText(receipt.restore.task_id, { exact: true }).waitFor({ timeout });
     await success.waitFor({ timeout });
     await panel.getByText(/^(独立读回校验通过|Independent readback verified)$/).waitFor({ timeout });
   }

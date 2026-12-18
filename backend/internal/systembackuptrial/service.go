@@ -31,8 +31,8 @@ import (
 )
 
 const maxEncoded = 64 << 20
-const maxTrialHeader = 16 << 10
-const maxTrialPlaintext = maxEncoded + maxHermesHistory + maxWorkspaceArchive + maxTrialHeader
+const maxTrialHeader = 1 << 20
+const maxTrialPlaintext = maxEncoded + maxHermesHistory + maxWorkspaceArchive + maxSkillHubBytes + maxTrialHeader
 
 var limits = domain.Limits{MaxRows: 100000, MaxBytes: maxEncoded}
 var taskID = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -40,9 +40,11 @@ var ciphertextDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 var errConfig = errors.New("trial configuration unavailable")
 var errReadback = errors.New("trial readback mismatch")
 var errArtifactChanged = errors.New("trial ciphertext differs from the checked backup")
+var errRestoreTargetConflict = errors.New("the nonempty trial target differs from the selected backup")
 
 type Task struct {
 	ID                       string                   `json:"id"`
+	Operation                string                   `json:"operation,omitempty"`
 	BackupID                 string                   `json:"backup_id,omitempty"`
 	Status                   string                   `json:"status"`
 	Stage                    string                   `json:"stage"`
@@ -55,6 +57,8 @@ type Task struct {
 	NativeHistory            *nativeHistoryReceipt    `json:"native_history,omitempty"`
 	Workspace                *workspaceFileReceipt    `json:"workspace_files,omitempty"`
 	InstanceContents         []instanceContentReceipt `json:"instance_contents,omitempty"`
+	Team                     *teamBackupManifest      `json:"team_backup,omitempty"`
+	Teams                    []teamBackupManifest     `json:"team_backups,omitempty"`
 	expectedCiphertextSHA256 string
 	selection                *backupSelection
 }
@@ -64,18 +68,26 @@ type Readiness struct {
 	RestoreMissing  []string                `json:"restore_missing"`
 	Environment     *trialEnvironmentStatus `json:"environment,omitempty"`
 	ImportAvailable bool                    `json:"import_available,omitempty"`
+	ResetPending    bool                    `json:"reset_pending,omitempty"`
 	Details         *readinessDetails       `json:"details,omitempty"`
 }
 
 type Service struct {
-	env             func(string) string
-	instanceProfile *trialEnvironment
-	environmentJobs func(string) (environmentJobs, error)
-	runtimeResult   []runtimeRestoreInstance
-	runtimeResultID string
-	mu              sync.Mutex
-	task            *Task
-	checking        bool
+	env                 func(string) string
+	instanceProfile     *trialEnvironment
+	environmentJobs     func(string) (environmentJobs, error)
+	runtimeResult       []runtimeRestoreInstance
+	runtimeTeam         *runtimeRestoreTeam
+	runtimeTeams        []runtimeRestoreTeam
+	runtimeAIGateway    bool
+	runtimeResources    bool
+	runtimeSkillHubPath string
+	readSkillHubObject  func(context.Context, string, int64) ([]byte, error)
+	runtimeResultID     string
+	mu                  sync.Mutex
+	task                *Task
+	checking            bool
+	downloadTickets     map[string]trialDownloadTicket
 }
 
 func New(env func(string) string) *Service { return &Service{env: env} }
@@ -292,10 +304,12 @@ func (s storage) open(ctx context.Context, receipt staging.Receipt, key []byte, 
 }
 
 type artifact struct {
-	Receipt staging.Receipt `json:"receipt"`
+	Receipt staging.Receipt  `json:"receipt"`
+	Lite    *staging.Receipt `json:"lite_workspaces,omitempty"`
 }
 
 type manifest struct {
+	Lite          *staging.Receipt            `json:"lite_workspaces,omitempty"`
 	SourceUUID    string                      `json:"source_uuid"`
 	SHA256        string                      `json:"snapshot_sha256"`
 	Counts        map[string]int              `json:"counts"`
@@ -305,6 +319,9 @@ type manifest struct {
 	HermesPro     *historySourceBinding       `json:"hermes_pro,omitempty"`
 	NativePro     *nativeHistorySourceBinding `json:"native_pro,omitempty"`
 	Contents      []instanceContentManifest   `json:"instance_contents,omitempty"`
+	Team          *teamBackupManifest         `json:"team_backup,omitempty"`
+	Teams         []teamBackupManifest        `json:"team_backups,omitempty"`
+	SkillHub      *skillHubManifest           `json:"skill_hub,omitempty"`
 }
 
 func (m manifest) historySection() (string, *historyManifest) {
@@ -343,14 +360,22 @@ type restoredArtifact struct {
 	manifest         manifest
 	history          []byte
 	workspace        []byte
+	teamArchives     []teamArchive
 	contents         []instanceArchiveContent
+	skillHub         []byte
 	ciphertextSHA256 string
 }
 
 func (a restoredArtifact) clearContent() {
 	clear(a.history)
 	clear(a.workspace)
+	clearTeamArchives(a.teamArchives)
 	clearInstanceContents(a.contents)
+	clear(a.skillHub)
+}
+
+func (m manifest) isTeamBackup() bool {
+	return m.Team != nil || len(m.Teams) != 0
 }
 
 func readArtifactSection(r io.Reader, length, limit int) ([]byte, error) {
@@ -370,26 +395,44 @@ func (s storage) snapshot(ctx context.Context, id string, a artifact, master []b
 	defer clear(key)
 	var plain bytes.Buffer
 	defer func() { clear(plain.Bytes()) }()
-	if err := s.open(ctx, a.Receipt, key, binding(id), &plain, maxTrialPlaintext); err != nil {
+	limit, rowLimits := int64(maxTrialPlaintext), limits
+	if a.Lite != nil {
+		if !validLiteReceipt(id, *a.Lite) {
+			return restoredArtifact{}, errReadback
+		}
+		limit, rowLimits = maxLiteMetadata, liteRecordLimits
+	}
+	if err := s.open(ctx, a.Receipt, key, binding(id), &plain, limit); err != nil {
 		return restoredArtifact{}, err
 	}
 	reader := bufio.NewReaderSize(bytes.NewReader(plain.Bytes()), maxTrialHeader)
 	line, err := reader.ReadSlice('\n')
+	isTeam := err == nil && string(line) == teamBackupMagic
+	if isTeam {
+		line, err = reader.ReadSlice('\n')
+	}
 	var m manifest
 	if err != nil || json.Unmarshal(line, &m) != nil || m.SourceUUID == "" ||
+		(m.Lite == nil) != (a.Lite == nil) || (m.Lite != nil && *m.Lite != *a.Lite) ||
+		isTeam != m.isTeamBackup() || len(m.Teams) > domain.MaxTrialTeams ||
+		(m.Team != nil && len(m.Teams) != 0) || (isTeam &&
+		(m.Hermes != nil || m.NativeHistory != nil || m.Workspace != nil || m.HermesPro != nil || m.NativePro != nil || len(m.Contents) != 0)) ||
 		(m.NativeHistory != nil && (m.Hermes != nil || !supportedNativeHistory(m.NativeHistory.Runtime))) ||
 		len(m.Contents) > maxInstanceContents || (len(m.Contents) != 0 &&
 		(m.Hermes != nil || m.NativeHistory != nil || m.Workspace != nil || m.proWorkspace() != nil)) {
 		return restoredArtifact{}, errReadback
 	}
-	var history, files []byte
+	var history, files, skillHub []byte
 	var contents []instanceArchiveContent
+	var teams []teamArchive
 	verified := false
 	defer func() {
 		if !verified {
 			clear(history)
 			clear(files)
 			clearInstanceContents(contents)
+			clearTeamArchives(teams)
+			clear(skillHub)
 		}
 	}()
 	if _, section := m.historySection(); section != nil {
@@ -404,11 +447,35 @@ func (s storage) snapshot(ctx context.Context, id string, a artifact, master []b
 			return restoredArtifact{}, err
 		}
 	}
+	if m.Team != nil {
+		files, err = readArtifactSection(reader, m.Team.ArchiveBytes, maxWorkspaceArchive)
+		if err != nil {
+			return restoredArtifact{}, err
+		}
+	}
+	remaining := maxWorkspaceArchive
+	for _, team := range m.Teams {
+		if !team.Combined {
+			return restoredArtifact{}, errReadback
+		}
+		data, err := readArtifactSection(reader, team.ArchiveBytes, remaining)
+		if err != nil {
+			return restoredArtifact{}, err
+		}
+		remaining -= len(data)
+		teams = append(teams, teamArchive{manifest: team, files: data})
+	}
 	contents, err = readInstanceContents(reader, m.Contents)
 	if err != nil {
 		return restoredArtifact{}, err
 	}
-	snapshot, err := domain.Decode(reader, limits)
+	if m.SkillHub != nil && m.SkillHub.Bytes != 0 {
+		skillHub, err = readArtifactSection(reader, m.SkillHub.Bytes, maxSkillHubBytes)
+		if err != nil {
+			return restoredArtifact{}, err
+		}
+	}
+	snapshot, err := domain.Decode(reader, rowLimits)
 	if err != nil {
 		return restoredArtifact{}, err
 	}
@@ -416,10 +483,38 @@ func (s storage) snapshot(ctx context.Context, id string, a artifact, master []b
 	if err != nil || digest != m.SHA256 || !maps.Equal(counts(snapshot), m.Counts) {
 		return restoredArtifact{}, errReadback
 	}
-	if err := domain.ValidateTrial(snapshot); err != nil {
-		return restoredArtifact{}, err
+	if m.Team != nil {
+		if err := m.Team.verify(snapshot, files); err != nil {
+			return restoredArtifact{}, err
+		}
+	} else if len(teams) != 0 {
+		scopes := make([]domain.TrialTeamScope, 0, len(teams))
+		for _, team := range teams {
+			scopes = append(scopes, team.manifest.TrialTeamScope)
+			if err := team.manifest.verifyWorkspace(team.files); err != nil {
+				return restoredArtifact{}, err
+			}
+		}
+		if err := domain.ValidateTrialTeams(snapshot, scopes, true); err != nil {
+			return restoredArtifact{}, err
+		}
+	} else {
+		if err := domain.ValidateTrial(snapshot); err != nil {
+			return restoredArtifact{}, err
+		}
 	}
 	if err := m.verifyContent(snapshot, history, files); err != nil {
+		return restoredArtifact{}, err
+	}
+	if m.Lite != nil {
+		if m.Team != nil || m.Hermes != nil || m.NativeHistory != nil || m.Workspace != nil || len(m.Contents) != 0 || m.proWorkspace() != nil {
+			return restoredArtifact{}, errReadback
+		}
+		if _, err := liteWorkspacePaths(snapshot); err != nil {
+			return restoredArtifact{}, err
+		}
+	}
+	if err := verifySkillHubSection(snapshot, m.SkillHub, skillHub); err != nil {
 		return restoredArtifact{}, err
 	}
 	for _, item := range contents {
@@ -428,7 +523,8 @@ func (s storage) snapshot(ctx context.Context, id string, a artifact, master []b
 		}
 	}
 	verified = true
-	return restoredArtifact{snapshot: snapshot, manifest: m, history: history, workspace: files, contents: contents, ciphertextSHA256: a.Receipt.SHA256}, nil
+	return restoredArtifact{snapshot: snapshot, manifest: m, history: history, workspace: files, contents: contents,
+		skillHub: skillHub, teamArchives: teams, ciphertextSHA256: a.Receipt.SHA256}, nil
 }
 
 func (m manifest) verifyContent(snapshot domain.Snapshot, history, files []byte) error {
@@ -515,6 +611,7 @@ func (s *Service) readiness(ctx context.Context) Readiness {
 	environment := s.environment(ctx, false)
 	result := Readiness{Environment: &environment}
 	if environment.Profile != nil {
+		result.ResetPending = errors.Is(s.checkTrialTargetReset(*environment.Profile), errTrialResetPending)
 		result.Details = newReadinessDetails(environment.Profile.Side)
 		if environment.State == "registered" {
 			result.Details.set("preparation", "not_configured", "", "", "")
@@ -555,7 +652,9 @@ func (s *Service) reportBackupReadiness(ctx context.Context, details *readinessD
 	} else {
 		defer source.Close()
 		details.result("source_credential", "")
-		if err := domain.CheckTrialSource(ctx, source, database, s.value("SOURCE_UUID")); err != nil {
+		profile, _ := s.environmentProfile()
+		catalogs := profile.Source.catalogContent()
+		if err := domain.CheckTrialRegisteredSource(ctx, source, database, s.value("SOURCE_UUID"), catalogs); err != nil {
 			reason := "source_" + category(err)
 			missing = append(missing, reason)
 			details.result("source_read", reason)
@@ -688,6 +787,28 @@ func (s *Service) reportRestoreDatabase(ctx context.Context, details *readinessD
 
 func category(err error) string {
 	switch {
+	case errors.Is(err, errSkillHubPackages):
+		return "skill_hub_packages"
+	case errors.Is(err, errSkillHubTarget):
+		return "skill_hub_target"
+	case errors.Is(err, domain.ErrTeamNotStopped):
+		return "team_not_stopped"
+	case errors.Is(err, domain.ErrLiteSiteNotStopped):
+		return "lite_site_not_stopped"
+	case errors.Is(err, domain.ErrLiteSiteTeamMembers):
+		return "lite_site_team_members"
+	case errors.Is(err, domain.ErrTeamScope):
+		return "team_scope"
+	case errors.Is(err, domain.ErrUnregisteredTeam):
+		return "unregistered_team"
+	case errors.Is(err, domain.ErrTeamArchive):
+		return "team_history_archive"
+	case errors.Is(err, errTeamConfiguration):
+		return "team_configuration"
+	case errors.Is(err, errTeamRedis):
+		return "team_redis"
+	case errors.Is(err, errTeamResources):
+		return "team_resources"
 	case errors.Is(err, domain.ErrTrialScope):
 		return "backup_scope_changed"
 	case errors.Is(err, errArtifactChanged):
@@ -706,6 +827,12 @@ func category(err error) string {
 		return "isolation"
 	case errors.Is(err, domain.ErrNotEmpty):
 		return "target_not_empty"
+	case errors.Is(err, errRestoreTargetConflict):
+		return "restore_target_conflict"
+	case errors.Is(err, errTrialResetPending):
+		return "reset_pending"
+	case errors.Is(err, domain.ErrTrialResetActive):
+		return "reset_runtime_active"
 	case errors.Is(err, domain.ErrData):
 		return "data"
 	case errors.Is(err, domain.ErrCapacity):

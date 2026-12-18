@@ -120,6 +120,21 @@ func (s *Service) InitializeRuntime(ctx context.Context, cfg *config.Config, bac
 		return nil, errRuntimeAdmission
 	}
 	defer root.Close()
+	if profileErr == nil {
+		if err := s.checkTrialTargetReset(profile); err != nil {
+			return nil, err
+		}
+	}
+	if m.Lite != nil {
+		if profileErr != nil || profile.Side != "target" || profile.Source.LiteSiteSnapshotUID == "" ||
+			s.value("WORKSPACE_FILES_TARGET_ROOT") != workspace {
+			return nil, errRuntimeAdmission
+		}
+		present, err := readRuntimeProof(root, liteRestoreProof, s.liteSiteProof(profile, key, backupID, readDatabase, bundle))
+		if err != nil || !present {
+			return nil, errRuntimeAdmission
+		}
+	}
 	items, err := s.instanceRestoreTargets(ctx, bundle, workspace)
 	if err != nil {
 		return nil, err
@@ -163,6 +178,21 @@ func (s *Service) InitializeRuntime(ctx context.Context, cfg *config.Config, bac
 	pool.SetConnMaxLifetime(cfg.Database.ConnMaxLifetime)
 	pool.SetConnMaxIdleTime(cfg.Database.ConnMaxIdleTime)
 	proofRoot := workspace
+	var teams trialTeamRestores
+	if m.isTeamBackup() {
+		teams, err = s.teamRestoreTargets(bundle, key, workspace, &placement)
+		if err != nil {
+			return nil, err
+		}
+		defer teams.clear()
+		if m.Team != nil {
+			proofRoot = teams[0].proofPath()
+		} else {
+			for _, team := range teams {
+				proofRoot += "\x00" + team.proofPath()
+			}
+		}
+	}
 	if len(items) != 0 {
 		proofRoot += instanceProofClaims(placement.ProPVCs)
 	}
@@ -178,11 +208,33 @@ func (s *Service) InitializeRuntime(ctx context.Context, cfg *config.Config, bac
 		defer proofVolume.Close()
 		proofRoot += "\x00" + placement.ProPVC.Claim
 	}
+	var skillRoot *os.Root
+	if m.SkillHub != nil {
+		skillRoot, err = s.openSkillHubTarget()
+		if err != nil {
+			return nil, err
+		}
+		defer skillRoot.Close()
+		proofRoot += "\x00skill-hub:" + profile.Target.SkillHubClaim
+	}
 	proof := runtimeAdmissionProof(key, backupID, a.Receipt.SHA256, runtimeDatabase, uuid, placement.Namespace, placement.StorageClass, proofRoot)
 	session, err := db.InitializeVerifiedTrialRuntime(ctx, pool, runtimeDatabase, uuid, func() error {
 		return admitTrialRuntime(ctx, reader, pool, proofVolume, proof, func() error {
 			if err := domain.VerifyRestoredTrial(ctx, reader, target, snapshot, placement); err != nil {
 				return err
+			}
+			if skillRoot != nil {
+				if err := restoreSkillHubFiles(ctx, skillRoot, bundle, false); err != nil {
+					return err
+				}
+				if err := verifySkillHubRuntimeVolume(skillRoot, proof, true); err != nil {
+					return err
+				}
+			}
+			for _, team := range teams {
+				if err := team.verifyInitial(ctx, root, team.artifact); err != nil {
+					return err
+				}
 			}
 			if runtime, section := m.historySection(); section != nil {
 				history, err := s.artifactHistoryTarget(m)
@@ -205,6 +257,11 @@ func (s *Service) InitializeRuntime(ctx context.Context, cfg *config.Config, bac
 	if err != nil {
 		return nil, err
 	}
+	if skillRoot != nil {
+		if err := verifySkillHubRuntimeVolume(skillRoot, proof, false); err != nil {
+			return nil, err
+		}
+	}
 	if cfg.Runtime.ContainerSlots == 0 && len(items) != 0 {
 		ownerProof := runtimeAdmissionProof(key, backupID, a.Receipt.SHA256, runtimeDatabase, uuid, placement.Namespace, placement.StorageClass, proofRoot+"\x00runtime-owners")
 		if err := adoptTrialRuntimeOwners(ctx, reader, root, items, ownerProof); err != nil {
@@ -214,7 +271,22 @@ func (s *Service) InitializeRuntime(ctx context.Context, cfg *config.Config, bac
 	// The mixed archive is verified in the full target namespace, where Lite
 	// pools also run. Per-user Pro workloads resolve from its namespace prefix.
 	cfg.Kubernetes.Common.Namespace = instanceNamespace
-	s.runtimeResult = s.describeRuntimeResult(bundle, items)
+	for _, team := range teams {
+		result := runtimeRestoreTeam{ID: team.team.ID, UserID: team.team.UserID, Name: team.team.Name}
+		if m.Team != nil {
+			s.runtimeTeam = &result
+		} else {
+			s.runtimeTeams = append(s.runtimeTeams, result)
+		}
+	}
+	if m.Team == nil || m.Team.Combined {
+		s.runtimeResult = s.describeRuntimeResult(bundle, items)
+	}
+	s.runtimeAIGateway = domain.HasTrialAIGateway(bundle.snapshot)
+	s.runtimeResources = domain.HasTrialResources(bundle.snapshot)
+	if skillRoot != nil {
+		s.runtimeSkillHubPath = skillRoot.Name()
+	}
 	// Expose a separate, non-secret identifier for browser-side verification
 	// records. A new activation of the same package gets its own identifier.
 	resultHash := sha256.New()

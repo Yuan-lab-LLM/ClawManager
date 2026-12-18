@@ -10,7 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
-const maxInstanceContents = 8
+const maxInstanceContents = 16
 
 type trialInstancePlacement struct {
 	SourceClaim string                `json:"source_workspace_claim"`

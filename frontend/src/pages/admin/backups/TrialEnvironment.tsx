@@ -1,3 +1,4 @@
+import { Badge, Button, Menu, MenuButton, MenuItem, MenuList, MenuPopover, MenuTrigger } from '@fluentui/react-components';
 import { useI18n } from '../../../contexts/I18nContext';
 import { downloadTrialJson } from './trialRestoreHandoff';
 import type { TrialWorkspaceSource } from './TrialWorkspacePicker';
@@ -21,9 +22,16 @@ type Placement = {
   runtime_activation?: { deployment: string; uid: string; container: string };
   hermes_history?: { user_id: number; instance_id: number; image: string; script_configmap: string; run_as_user: number };
   workspace_files?: TrialWorkspaceSource;
+  lite_site_snapshot_uid?: string;
+  team_backup?: { team_id: number; user_id: number };
+  team_backups?: { team_id: number; user_id: number }[];
+  ai_gateway_backup?: boolean;
+  skill_hub_backup?: boolean;
+  resources_backup?: boolean;
+  skill_hub_claim?: string;
 };
 
-type PlacementReference = Exclude<keyof Placement, 'hermes_history' | 'workspace_files' | 'runtime_activation'>;
+type PlacementReference = Exclude<keyof Placement, 'hermes_history' | 'workspace_files' | 'lite_site_snapshot_uid' | 'runtime_activation' | 'team_backup' | 'team_backups' | 'ai_gateway_backup' | 'skill_hub_backup' | 'resources_backup'>;
 
 export type TrialEnvironmentStatus = {
   state: 'unregistered' | 'invalid' | 'registered' | 'waiting' | 'running' | 'prepared' | 'failed' | 'unavailable';
@@ -41,6 +49,7 @@ export type TrialReadiness = {
   restore_missing: string[] | null;
   environment?: TrialEnvironmentStatus;
   import_available?: boolean;
+  reset_pending?: boolean;
   details?: ReadinessDetails;
 };
 
@@ -65,20 +74,20 @@ export default function TrialEnvironment({
   const state = environment?.state;
   const details = readiness?.details?.side === profile?.side ? readiness?.details : undefined;
   const statuses: Record<TrialEnvironmentStatus['state'], string> = zh ? {
-    unregistered: '平台尚未登记试行配置',
-    invalid: '登记的试行配置无效，请联系平台管理员核对',
+    unregistered: '平台尚未登记备份配置',
+    invalid: '登记的备份配置无效，请联系平台管理员核对',
     registered: '已登记配置，尚未绑定准备任务',
     waiting: '准备任务可启动',
-    running: '正在准备试行环境',
+    running: '正在准备备份环境',
     prepared: '准备任务已完成',
     failed: '准备任务失败，请联系平台管理员处理后重新登记',
     unavailable: '无法读取或启动已登记的准备任务',
   } : {
-    unregistered: 'The platform has not registered trial configuration',
-    invalid: 'The registered trial configuration is invalid. Contact the platform administrator.',
+    unregistered: 'The platform has not registered backup configuration',
+    invalid: 'The registered backup configuration is invalid. Contact the platform administrator.',
     registered: 'Configuration is registered. No preparation job is assigned.',
     waiting: 'Ready to run the preparation job',
-    running: 'Preparing the trial environment',
+    running: 'Preparing the backup environment',
     prepared: 'Preparation job completed',
     failed: 'The preparation job failed. Ask the platform administrator to resolve it and register a replacement.',
     unavailable: 'Cannot read or start the registered preparation job',
@@ -89,12 +98,14 @@ export default function TrialEnvironment({
     workspace_storage_class: '工作区存储类', instance_storage_class: '实例存储类',
     key_secret: '加密密钥 Secret', source_read_secret: '源只读 Secret', restore_write_secret: '恢复写入 Secret',
     restore_read_secret: '独立复核 Secret', runtime_secret: '运行账号 Secret',
+    skill_hub_claim: 'Skill Hub PVC',
   } : {
     cluster: 'Cluster', namespace: 'Namespace', image: 'Image', service_account: 'Service account',
     artifact_claim: 'Artifact PVC', artifact_storage_class: 'Artifact storage class', workspace_claim: 'Workspace PVC',
     workspace_storage_class: 'Workspace storage class', instance_storage_class: 'Instance storage class',
     key_secret: 'Encryption key Secret', source_read_secret: 'Source reader Secret', restore_write_secret: 'Restore writer Secret',
     restore_read_secret: 'Independent verifier Secret', runtime_secret: 'Runtime account Secret',
+    skill_hub_claim: 'Skill Hub PVC',
   };
 
   function downloadCheck() {
@@ -115,33 +126,44 @@ export default function TrialEnvironment({
   const showTargetCheck = !!readiness && profile?.side !== 'source';
   const sourceMissing = readiness?.missing ?? [];
   const targetMissing = readiness?.restore_missing ?? [];
-  const button = 'app-button-secondary max-md:min-h-11';
+  const control = 'max-md:!min-h-11';
 
-  return <div className="space-y-2 rounded-[var(--cm-radius-panel)] border border-[var(--cm-border-subtle)] p-3" aria-labelledby="trial-environment-title">
-    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-      <h3 id="trial-environment-title" className="text-sm font-medium text-[var(--cm-ink)]">{zh ? '试行环境配置' : 'Trial environment configuration'}</h3>
-      {profile && <span className="text-sm text-[var(--cm-muted)]">{zh ? '版本 ' : 'Revision '}{profile.revision}</span>}
-    </div>
-    {(state || checking) && <p role="status" className={state === 'failed' || state === 'invalid' || state === 'unavailable' ? 'text-sm text-[var(--cm-warning)]' : 'text-sm text-[var(--cm-text)]'}>
-      {checking ? (zh ? '正在检查当前环境…' : 'Checking the current environment…')
-        : preparing ? (zh ? '正在启动准备任务…' : 'Starting preparation…')
-          : state && statuses[state]}
-    </p>}
-    <div className="flex flex-wrap gap-2">
-      <button type="button" className={button} disabled={checkDisabled || checking} onClick={onCheck}>
-        {zh ? '检查试行就绪状态' : 'Check trial readiness'}
-      </button>
-      {profile?.prepare_job && <button type="button" className={button}
-        disabled={disabled || preparing || state !== 'waiting'} onClick={onPrepare}>
-        {zh ? '准备试行环境' : 'Prepare trial environment'}
-      </button>}
-      {profile && <button type="button" className={button}
-        onClick={() => downloadTrialJson(`backup-trial-${profile.side}-${profile.revision}.json`, profile)}>
-        {zh ? '下载配置摘要' : 'Download configuration summary'}
-      </button>}
-      {profile && readiness && <button type="button" className={button} onClick={downloadCheck}>
-        {zh ? '下载环境检查报告' : 'Download environment check report'}
-      </button>}
+  return <section className="app-panel min-w-0 space-y-3 p-4" aria-labelledby="trial-environment-title">
+    <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
+      <div className="min-w-0 space-y-1">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <h2 id="trial-environment-title" className="text-base font-semibold text-[var(--cm-ink)]">{zh ? '环境配置' : 'Environment configuration'}</h2>
+          {state === 'prepared' && !checking && <Badge role="status" appearance="tint" color="success">{statuses.prepared}</Badge>}
+        </div>
+        {profile && <p className="break-words text-sm text-[var(--cm-muted)]">{zh ? '版本 ' : 'Revision '}{profile.revision}</p>}
+        {(checking || preparing || (state && state !== 'prepared')) && <p role="status" className={state === 'failed' || state === 'invalid' || state === 'unavailable' ? 'text-sm text-[var(--cm-warning)]' : 'text-sm text-[var(--cm-text)]'}>
+          {checking ? (zh ? '正在检查当前环境…' : 'Checking the current environment…')
+            : preparing ? (zh ? '正在启动准备任务…' : 'Starting preparation…')
+              : state && statuses[state]}
+        </p>}
+      </div>
+      <div className="flex flex-wrap gap-2">
+        <Button appearance="secondary" className={control} disabled={checkDisabled || checking} onClick={onCheck}>
+          {zh ? '检查环境就绪状态' : 'Check environment readiness'}
+        </Button>
+        {profile?.prepare_job && (state === 'waiting' || preparing) && <Button appearance="secondary" className={control}
+          disabled={disabled || preparing || state !== 'waiting'} onClick={onPrepare}>
+          {zh ? '准备备份环境' : 'Prepare backup environment'}
+        </Button>}
+        {profile && <Menu>
+          <MenuTrigger disableButtonEnhancement>
+            <MenuButton appearance="subtle" className={control}>{zh ? '下载' : 'Download'}</MenuButton>
+          </MenuTrigger>
+          <MenuPopover>
+            <MenuList>
+              <MenuItem onClick={() => downloadTrialJson(`backup-trial-${profile.side}-${profile.revision}.json`, profile)}>
+                {zh ? '配置摘要' : 'Configuration summary'}
+              </MenuItem>
+              {readiness && <MenuItem onClick={downloadCheck}>{zh ? '环境检查报告' : 'Environment check report'}</MenuItem>}
+            </MenuList>
+          </MenuPopover>
+        </Menu>}
+      </div>
     </div>
     <div aria-live="polite" className="space-y-1 text-sm">
       {showSourceCheck && (sourceMissing.length
@@ -183,5 +205,5 @@ export default function TrialEnvironment({
         </div>
       </details>
     </>}
-  </div>;
+  </section>;
 }

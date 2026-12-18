@@ -74,6 +74,34 @@ func TestRuntimeActivationPatchesOnlyRegisteredApplication(t *testing.T) {
 		!strings.Contains(string(raw), `"name":"RUNTIME_SCHEDULER_ENABLED","value":"true"`) {
 		t.Fatalf("registered isolated pools were not enabled: %s, %v", raw, err)
 	}
+	t.Run("reuse the registered DSN mount", func(t *testing.T) {
+		existing := deployment.DeepCopy()
+		pod := &existing.Spec.Template.Spec
+		mode := int32(0o440)
+		pod.Volumes = append(pod.Volumes, core.Volume{Name: "trial-runtime-dsn", VolumeSource: core.VolumeSource{
+			Secret: &core.SecretVolumeSource{SecretName: target.RuntimeSecret, DefaultMode: &mode, Items: []core.KeyToPath{{Key: "dsn", Path: "dsn"}}},
+		}})
+		mounts := &pod.Containers[1].VolumeMounts
+		*mounts = append(*mounts, core.VolumeMount{Name: "trial-runtime-dsn", MountPath: runtimeDSNMount, ReadOnly: true})
+		raw, err := runtimeDeploymentPatch(profile, existing, "cm_drill_trial_fixture", backup, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var changes []struct{ Path string }
+		if err := json.Unmarshal(raw, &changes); err != nil || len(changes) != 3 ||
+			changes[2].Path != "/spec/template/spec/containers/1/env" {
+			t.Fatalf("DSN volume or mount was unnecessarily added: %s, %v", raw, err)
+		}
+		(*mounts)[1].ReadOnly = false
+		if _, err := runtimeDeploymentPatch(profile, existing, "cm_drill_trial_fixture", backup, request); err == nil {
+			t.Fatal("accepted a writable DSN mount")
+		}
+		(*mounts)[1].ReadOnly = true
+		pod.Volumes[1].Secret.SecretName = "unregistered"
+		if _, err := runtimeDeploymentPatch(profile, existing, "cm_drill_trial_fixture", backup, request); err == nil {
+			t.Fatal("accepted an unregistered Secret")
+		}
+	})
 	deployment.UID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 	if _, err := runtimeDeploymentPatch(profile, deployment, "cm_drill_trial_fixture", backup, request); err == nil {
 		t.Fatal("a replacement Deployment was accepted")

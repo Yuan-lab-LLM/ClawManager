@@ -4,14 +4,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"slices"
 	"strings"
 )
 
 // The trial keeps deployment-owned defaults already present on a fresh
-// migrated target. These rows are never restored from the source.
+// migrated target. A scoped Gateway restore requires empty gateway tables.
 func trialSeedLimit(name string) int {
 	switch name {
-	case "system_image_settings", "skill_hub_tags":
+	case "system_image_settings", "skill_hub_tags", "llm_models", "llm_runtime_model_aliases", "llm_runtime_provider_refs":
 		return 128
 	case "instance_lifecycle_scheduler", "northbound_admin_settings":
 		return 1
@@ -32,10 +33,13 @@ func validTrialSeedRow(table string, row Row) bool {
 	}
 }
 
-func captureTrialSeeds(ctx context.Context, q queryer, catalog []Table) (map[string][32]byte, error) {
+func captureTrialSeeds(ctx context.Context, q queryer, catalog []Table, teams bool, content TrialCatalogContent) (map[string][32]byte, error) {
 	result := make(map[string][32]byte)
 	for _, table := range catalog {
-		if trialSeedLimit(table.Name) == 0 {
+		if trialSeedLimit(table.Name) == 0 || (strings.HasPrefix(table.Name, "llm_") && (!teams || content.AIGateway)) ||
+			(content.SkillHub && table.Name == "skill_hub_tags") ||
+			(content.Resources && table.Name == "system_image_settings") ||
+			(content.SiteSettings && table.Name == "northbound_admin_settings") {
 			continue
 		}
 		digest, err := trialSeedDigest(ctx, q, table)
@@ -53,7 +57,14 @@ func captureTrialSeeds(ctx context.Context, q queryer, catalog []Table) (map[str
 func trialSeedDigest(ctx context.Context, q queryer, table Table) ([32]byte, error) {
 	var digest [32]byte
 	rowLimit := trialSeedLimit(table.Name)
-	if rowLimit == 0 || table.Engine != "InnoDB" || len(table.PrimaryKey) != 1 || table.PrimaryKey[0] != "id" || len(table.Columns) == 0 {
+	keysInOrder := []string{"id"}
+	switch table.Name {
+	case "llm_runtime_model_aliases":
+		keysInOrder = []string{"alias"}
+	case "llm_runtime_provider_refs":
+		keysInOrder = []string{"provider_id", "model_ref"}
+	}
+	if rowLimit == 0 || table.Engine != "InnoDB" || !slices.Equal(table.PrimaryKey, keysInOrder) || len(table.Columns) == 0 {
 		return digest, ErrSchema
 	}
 	name, err := quoted(table.Name)
@@ -68,7 +79,15 @@ func trialSeedDigest(ctx context.Context, q queryer, table Table) ([32]byte, err
 		}
 		cols = append(cols, col)
 	}
-	rows, err := q.QueryContext(ctx, "SELECT "+strings.Join(cols, ",")+" FROM "+name+" ORDER BY `id`")
+	var keys []string
+	for _, key := range table.PrimaryKey {
+		column, err := quoted(key)
+		if err != nil {
+			return digest, err
+		}
+		keys = append(keys, column)
+	}
+	rows, err := q.QueryContext(ctx, "SELECT "+strings.Join(cols, ",")+" FROM "+name+" ORDER BY "+strings.Join(keys, ","))
 	if err != nil {
 		return digest, ErrDatabase
 	}

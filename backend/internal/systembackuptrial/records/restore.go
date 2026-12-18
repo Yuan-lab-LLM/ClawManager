@@ -3,6 +3,8 @@ package records
 import (
 	"context"
 	"database/sql"
+	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -40,11 +42,12 @@ func RestoreTrial(ctx context.Context, db *sql.DB, target DrillTarget, source Sn
 	if err != nil {
 		return RestorePlan{}, err
 	}
-	plan.trialSeeds, err = captureTrialSeeds(ctx, tx, catalog)
+	catalogContent := trialCatalogContent(source)
+	plan.trialSeeds, err = captureTrialSeeds(ctx, tx, catalog, len(placement.teamPlacements()) != 0, catalogContent)
 	if err != nil {
 		return RestorePlan{}, err
 	}
-	if err := checkBlankWithSeeds(ctx, tx, catalog, plan.trialSeeds); err != nil {
+	if err := checkBlankWithSeeds(ctx, tx, catalog, plan.trialSeeds, catalogContent); err != nil {
 		return RestorePlan{}, err
 	}
 	if err := canonicalizeTargetJSON(ctx, tx, &plan); err != nil {
@@ -52,6 +55,21 @@ func RestoreTrial(ctx context.Context, db *sql.DB, target DrillTarget, source Sn
 	}
 	if err := target.check(ctx, conn); err != nil {
 		return RestorePlan{}, err
+	}
+	if catalogContent.SkillHub {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM skill_hub_tags"); err != nil {
+			return RestorePlan{}, ErrDatabase
+		}
+	}
+	if catalogContent.Resources {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM system_image_settings"); err != nil {
+			return RestorePlan{}, ErrDatabase
+		}
+	}
+	if catalogContent.SiteSettings {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM northbound_admin_settings WHERE id=1"); err != nil {
+			return RestorePlan{}, ErrDatabase
+		}
 	}
 	for _, query := range []string{"DELETE FROM user_quotas", "DELETE FROM users"} {
 		if _, err := tx.ExecContext(ctx, query); err != nil {
@@ -100,8 +118,49 @@ func RestoreTrial(ctx context.Context, db *sql.DB, target DrillTarget, source Sn
 	return plan, nil
 }
 func normalizeTrial(ctx context.Context, source Snapshot, target []Table, placement Placement) (RestorePlan, error) {
-	if err := ValidateTrial(source); err != nil {
+	if placement.Team != nil && len(placement.Teams) != 0 {
+		return RestorePlan{}, ErrTeamScope
+	}
+	teams := placement.teamPlacements()
+	var err error
+	if len(teams) != 0 {
+		scopes := make([]TrialTeamScope, 0, len(teams))
+		for _, team := range teams {
+			if team == nil || team.Combined != teams[0].Combined {
+				return RestorePlan{}, ErrTeamScope
+			}
+			scopes = append(scopes, team.Scope)
+		}
+		err = ValidateTrialTeams(source, scopes, teams[0].Combined)
+	} else {
+		err = ValidateTrial(source)
+	}
+	if err != nil {
 		return RestorePlan{}, err
+	}
+	if len(teams) != 0 {
+		members := make(map[string]string)
+		for _, table := range source.Tables {
+			if table.Name == "team_members" {
+				for _, row := range table.Rows {
+					if row["status"].String() != "deleted" {
+						members[row["instance_id"].String()] = row["team_id"].String()
+					}
+				}
+			}
+		}
+		for _, team := range teams {
+			teamID := strconv.FormatInt(team.Scope.ID, 10)
+			for id, member := range team.Instances {
+				if members[id] != teamID || member.Workspace == "" || member.Environment == "" {
+					return RestorePlan{}, ErrNormalization
+				}
+				delete(members, id)
+			}
+		}
+		if len(members) != 0 {
+			return RestorePlan{}, ErrNormalization
+		}
 	}
 	if placement.Namespace == "" || placement.StorageClass == "" {
 		return RestorePlan{}, ErrIsolation
@@ -128,16 +187,16 @@ func normalizeTrial(ctx context.Context, source Snapshot, target []Table, placem
 		}
 		targets[t.Name] = t
 	}
-	plan := RestorePlan{Data: Snapshot{Version: Version}}
+	plan := RestorePlan{Data: Snapshot{Version: source.Version}}
 	for _, table := range source.Tables {
 		if err := ctx.Err(); err != nil {
 			return RestorePlan{}, err
 		}
-		if len(table.Rows) == 0 {
+		if len(table.Rows) == 0 && !isTrialCatalogTable(table.Name) {
 			continue
 		}
 		dest, ok := targets[table.Name]
-		if !ok || dest.Engine != "InnoDB" || len(dest.PrimaryKey) != 1 || dest.PrimaryKey[0] != "id" {
+		if !ok || dest.Engine != "InnoDB" || !slices.Equal(dest.PrimaryKey, trialPrimaryKeys(table.Name)) {
 			return RestorePlan{}, ErrSchema
 		}
 		out, err := planTrialTable(table, dest, placement)
@@ -161,6 +220,12 @@ func normalizeTrial(ctx context.Context, source Snapshot, target []Table, placem
 }
 
 func planTrialTable(source, target Table, placement Placement) (Table, error) {
+	if isTrialCatalogTable(source.Name) {
+		return planTrialCatalogTable(source, target, placement.Namespace)
+	}
+	if teams := placement.teamPlacements(); len(teams) != 0 && trialTeamColumns[source.Name] != "" {
+		return planTrialTeamTable(source, target, teams)
+	}
 	columns := make(map[string]Column, len(target.Columns))
 	allowed := " " + restoreColumns[source.Name] + " "
 	reset := trialReset[source.Name]
@@ -217,6 +282,16 @@ func planTrialTable(source, target Table, placement Placement) (Table, error) {
 				}
 				set(row, "pvc_name", Text(pvc.Claim))
 				break
+			}
+			for _, team := range placement.teamPlacements() {
+				if member, ok := team.Instances[archived["id"].String()]; ok {
+					if !hasColumn(out, "workspace_path") || !hasColumn(out, "environment_overrides_json") {
+						return Table{}, ErrNormalization
+					}
+					row["workspace_path"] = Text(member.Workspace)
+					row["environment_overrides_json"] = Text(member.Environment)
+					break
+				}
 			}
 		}
 		out.Rows = append(out.Rows, row)

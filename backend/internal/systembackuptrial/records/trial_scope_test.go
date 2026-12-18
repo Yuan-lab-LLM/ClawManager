@@ -70,7 +70,7 @@ func TestTrialScopeMySQLRoundTrip(t *testing.T) {
 	const targetName = "cm_drill_trial_scope_target"
 	source := open("TRIAL_SCOPE_MYSQL_SOURCE_DSN")
 	sourceUUID := os.Getenv("TRIAL_SCOPE_MYSQL_SOURCE_UUID")
-	options, err := ListTrialOptions(ctx, source, sourceName, sourceUUID, 0, 202)
+	options, err := ListTrialOptions(ctx, source, sourceName, sourceUUID, 0, 202, false)
 	if err != nil || len(options.Users) != 3 || !options.Users[0].Admin || options.Users[2].Admin ||
 		len(options.Instances) != 2 || options.Instances[0].ID != 203 || options.Instances[0].UserID != 20 {
 		t.Fatalf("unexpected selection options: %+v, %v", options, err)

@@ -47,9 +47,17 @@ try {
     await page.route('**/api/v1/instances/*/status', (route) => route.fulfill({ json: { data: { instance_status: { status: 'running', availability: 'available' } } } }));
     await page.route('**/api/v1/trial-runtime/result', async (route) => {
       await new Promise((resolve) => setTimeout(resolve, 160));
-      await route.fulfill({ json: result });
+      await route.fulfill({ json: { ...result, team: { team_id: 31, name: 'Restored team fixture' }, teams: [],
+        ai_gateway: true, skill_hub: true, resources: true } });
     });
     await page.goto(origin + '/restore-results', { waitUntil: 'domcontentloaded', timeout: 75_000 });
+    const resources = page.getByRole('region', { name: /^(已恢复的资源|Restored resources)$/ });
+    await expect(resources.getByRole('link', { name: /Restored team fixture/ })).toHaveAttribute('href', '/teams/31');
+    await expect(resources.getByRole('link', { name: /^(AI 网关|AI Gateway)$/ })).toHaveAttribute('href', '/admin/ai-gateway');
+    await expect(resources.getByRole('link', { name: 'Skill Hub', exact: true })).toHaveAttribute('href', '/skill-hub');
+    await expect(resources.getByRole('link', { name: /^(平台设置|Platform settings)$/ })).toHaveAttribute('href', '/admin/settings');
+    const instances = page.getByRole('region', { name: /^(已恢复的实例|Restored instances)$/ });
+    await expect(instances.getByText('3', { exact: true })).toBeVisible();
     const disclosure = page.getByText(/2 场恢复会话|2 restored sessions/, { exact: true }).first();
     await expect(disclosure).toBeVisible();
     await disclosure.focus();
@@ -129,7 +137,7 @@ try {
     await expect(page.getByRole('complementary', { name: 'Restored session location' }).getByText('/config/workspace/project', { exact: true })).toBeVisible();
     await page.close();
   }
-  for (const [status, data, text] of [[503, {}, 'Could not load the restore results.'], [200, { ...result, instances: [] }, 'There are no restored instances available to this account.']]) {
+  for (const [status, data, text] of [[503, {}, 'Could not load the restore results.'], [200, { ...result, instances: [] }, 'There are no restore results available to this account.']]) {
     const page = await browser.newPage();
     await page.addInitScript(() => {
       localStorage.setItem('clawmanager_locale', 'en');

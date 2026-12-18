@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"time"
 
@@ -20,16 +21,38 @@ import (
 type backupSelection struct {
 	Mode string `json:"mode"`
 	domain.TrialScope
+	LiteSite        bool                       `json:"lite_site,omitempty"`
+	TeamID          int64                      `json:"team_id,omitempty"`
+	TeamIDs         []int64                    `json:"team_ids,omitempty"`
+	AIGateway       bool                       `json:"ai_gateway,omitempty"`
+	SkillHub        bool                       `json:"skill_hub,omitempty"`
+	Resources       bool                       `json:"resources,omitempty"`
 	HistorySHA256   string                     `json:"hermes_history_sha256,omitempty"`
 	HistorySessions *historySessionSelection   `json:"hermes_sessions,omitempty"`
 	NativeSessions  *nativeHistorySelection    `json:"native_sessions,omitempty"`
 	WorkspaceSHA256 string                     `json:"workspace_selection_sha256,omitempty"`
 	WorkspaceDir    *workspaceSelection        `json:"workspace_directory,omitempty"`
 	Contents        []instanceContentSelection `json:"instance_contents,omitempty"`
+	openClawConfig  bool
+	siteSettings    bool
+}
+
+func (p trialPlacement) catalogContent() domain.TrialCatalogContent {
+	return domain.TrialCatalogContent{
+		AIGateway: p.AIGatewayBackup, SkillHub: p.SkillHubBackup, Resources: p.ResourcesBackup,
+		OpenClawConfig: p.OpenClawConfigBackup, SiteSettings: p.SiteSettingsBackup,
+	}
 }
 
 func (s backupSelection) valid() bool {
-	return (s.Mode == "all" && len(s.UserIDs)+len(s.Instances) == 0 || s.Mode == "selected" && s.TrialScope.Valid()) &&
+	if s.LiteSite {
+		teamOnly := len(s.UserIDs)+len(s.Instances) == 0 && (s.TeamID != 0 || len(s.TeamIDs) != 0)
+		return s.Mode == "selected" && (s.TrialScope.ValidLite() || teamOnly) && s.validTeamIDs() &&
+			!s.hasSingleContent() && len(s.Contents) == 0
+	}
+	empty := len(s.UserIDs)+len(s.Instances) == 0
+	return s.validTeamIDs() && (s.Mode == "all" && empty ||
+		s.Mode == "selected" && (s.TrialScope.Valid() || empty && (s.TeamID > 0 || len(s.TeamIDs) != 0 || s.AIGateway || s.SkillHub || s.Resources))) &&
 		(s.HistorySHA256 == "" || ciphertextDigest.MatchString(s.HistorySHA256)) &&
 		(s.HistorySessions == nil || s.HistorySHA256 == "" && s.HistorySessions.valid()) &&
 		(s.NativeSessions == nil || s.HistorySessions == nil && s.HistorySHA256 == "" && s.NativeSessions.valid()) &&
@@ -37,11 +60,23 @@ func (s backupSelection) valid() bool {
 		(s.WorkspaceDir == nil || s.WorkspaceSHA256 == "" && s.WorkspaceDir.valid()) && s.validInstanceContents()
 }
 
+func (s backupSelection) validTeamIDs() bool {
+	if s.TeamID < 0 || len(s.TeamIDs) > domain.MaxTrialTeams || (s.TeamID != 0 && len(s.TeamIDs) != 0) {
+		return false
+	}
+	for i, id := range s.TeamIDs {
+		if id <= 0 || slices.Contains(s.TeamIDs[:i], id) {
+			return false
+		}
+	}
+	return true
+}
+
 func readBackupSelection(c *gin.Context) (*backupSelection, error) {
 	if c.Request.Body == nil || c.Request.Body == http.NoBody {
 		return nil, nil
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10))
+	raw, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20))
 	if err != nil {
 		return nil, err
 	}
@@ -51,7 +86,8 @@ func readBackupSelection(c *gin.Context) (*backupSelection, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	var selection backupSelection
-	if decoder.Decode(&selection) != nil || decoder.Decode(new(any)) != io.EOF || !selection.valid() {
+	if decoder.Decode(&selection) != nil || decoder.Decode(new(any)) != io.EOF ||
+		(!selection.LiteSite && len(raw) > 64<<10) || !selection.valid() {
 		return nil, domain.ErrTrialScope
 	}
 	return &selection, nil
@@ -67,6 +103,7 @@ type preparedBackupContent struct {
 
 type backupScopeOptions struct {
 	domain.TrialOptions
+	SelectionLimit  int                         `json:"selection_limit,omitempty"`
 	Hermes          *preparedBackupContent      `json:"hermes_history,omitempty"`
 	HermesSource    *historySourceBinding       `json:"hermes_source,omitempty"`
 	NativeSource    *nativeHistorySourceBinding `json:"native_source,omitempty"`
@@ -136,7 +173,9 @@ func (s *Service) handleBackupOptions(c *gin.Context) {
 	query, err := url.ParseQuery(c.Request.URL.RawQuery)
 	afterUser, userErr := parseBackupOptionsCursor(query, "after_user")
 	afterInstance, instanceErr := parseBackupOptionsCursor(query, "after_instance")
-	if err != nil || userErr != nil || instanceErr != nil {
+	liteParam := query["lite_site"]
+	lite := len(liteParam) == 1 && liteParam[0] == "true"
+	if err != nil || userErr != nil || instanceErr != nil || (len(liteParam) != 0 && !lite) {
 		c.JSON(http.StatusBadRequest, gin.H{"code": "invalid_backup_scope"})
 		return
 	}
@@ -147,18 +186,27 @@ func (s *Service) handleBackupOptions(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"code": "trial_environment_source"})
 		return
 	}
+	if lite && environment.Profile.Source.LiteSiteSnapshotUID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"code": "invalid_backup_scope"})
+		return
+	}
 	source, database, err := s.database("SOURCE")
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"code": "source_credential"})
 		return
 	}
 	defer source.Close()
-	options, err := domain.ListTrialOptions(ctx, source, database, s.value("SOURCE_UUID"), afterUser, afterInstance)
+	options, err := domain.ListTrialOptions(ctx, source, database, s.value("SOURCE_UUID"), afterUser, afterInstance, lite)
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"code": "source_" + category(err)})
 		return
 	}
 	result := backupScopeOptions{TrialOptions: options}
+	if lite {
+		result.SelectionLimit = domain.MaxTrialLiteSelection
+		c.JSON(http.StatusOK, result)
+		return
+	}
 	if afterUser == 0 && afterInstance == 0 {
 		for _, entry := range environment.Profile.Contents {
 			binding := entry.binding()

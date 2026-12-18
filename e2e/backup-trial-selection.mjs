@@ -70,9 +70,9 @@ async function findOnPage(control, more, busy, timeout) {
 }
 
 export async function chooseBackupSelection(panel, selection, profile, timeout) {
-  await panel.getByRole('button', { name: /^(选择备份内容|Choose backup contents)$/ }).click({ timeout });
+  await panel.getByRole('button', { name: /^(创建备份|Create backup)$/ }).click({ timeout });
   const scope = panel.getByRole('group', { name: /^(备份内容|Backup contents)$/ });
-  await scope.getByRole('radio', { name: /^(选择账号和实例|Select accounts and instances)$/ }).waitFor({ timeout });
+  await scope.getByRole('radio', { name: /^(自选备份内容|Choose backup contents)$/ }).check({ timeout });
   const busy = scope.getByText(/^(正在读取可选内容…|Loading available content…)$/);
   const users = scope.getByRole('heading', { name: /^(账号|Accounts)$/ }).locator('xpath=..');
   const instances = scope.getByRole('heading', { name: /^(实例|Instances)$/ }).locator('xpath=..');
@@ -114,5 +114,5 @@ export async function chooseBackupSelection(panel, selection, profile, timeout) 
     requireSelection((await workspace.locator('code[aria-label]').textContent({ timeout })) === directory);
     await workspace.getByRole('checkbox', { name: /^(备份当前目录及子目录|Back up this directory and its subdirectories)$/ }).check({ timeout });
   }
-  return scope.getByRole('button', { name: /^(创建所选备份|Create selected backup)$/ });
+  return scope.getByRole('button', { name: /^(创建备份|Create backup)$/ });
 }

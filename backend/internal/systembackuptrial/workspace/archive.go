@@ -5,6 +5,7 @@ package workspace
 import (
 	"archive/tar"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"io/fs"
@@ -37,6 +38,14 @@ func Archive(ctx context.Context, root *os.Root, dst io.Writer, limits Limits) (
 // ArchiveWithLayout authorizes only the exact named release layout. Symlinks
 // are archived as text; Wine drives and DeepSeek image packages are not read.
 func ArchiveWithLayout(ctx context.Context, root *os.Root, dst io.Writer, limits Limits, layout Layout) (Report, error) {
+	return archive(ctx, root, dst, limits, layout, nil)
+}
+
+func ArchiveFiltered(ctx context.Context, root *os.Root, dst io.Writer, limits Limits, include func(string) bool) (Report, error) {
+	return archive(ctx, root, dst, limits, "", include)
+}
+
+func archive(ctx context.Context, root *os.Root, dst io.Writer, limits Limits, layout Layout, include func(string) bool) (Report, error) {
 	var report Report
 	if root == nil || limits.MaxFiles <= 0 || limits.MaxBytes <= 0 || !layout.executable() {
 		return report, ErrArchive
@@ -51,6 +60,12 @@ func ArchiveWithLayout(ctx context.Context, root *os.Root, dst io.Writer, limits
 		}
 		if e := ctx.Err(); e != nil {
 			return e
+		}
+		if name != "." && include != nil && !include(name) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
 		}
 		if !layout.name(name) {
 			return ErrArchive
@@ -151,6 +166,16 @@ func Restore(ctx context.Context, root *os.Root, src io.Reader, limits Limits, p
 // write and metadata operation. Its meaning is the future container root, not
 // permission for the backup process to read/write outside this os.Root.
 func RestoreWithLayout(ctx context.Context, root *os.Root, src io.Reader, limits Limits, preserveOwner bool, layout Layout) (Report, error) {
+	return restore(ctx, root, src, limits, preserveOwner, layout, false)
+}
+
+// RestoreWithFileReadback verifies file contents before the caller applies
+// target-specific overlays to a quarantined workspace.
+func RestoreWithFileReadback(ctx context.Context, root *os.Root, src io.Reader, limits Limits, preserveOwner bool) (Report, error) {
+	return restore(ctx, root, src, limits, preserveOwner, "", true)
+}
+
+func restore(ctx context.Context, root *os.Root, src io.Reader, limits Limits, preserveOwner bool, layout Layout, readBack bool) (Report, error) {
 	var report Report
 	if root == nil || limits.MaxFiles <= 0 || limits.MaxBytes <= 0 || !layout.executable() {
 		return report, ErrArchive
@@ -210,10 +235,30 @@ func RestoreWithLayout(ctx context.Context, root *os.Root, src io.Reader, limits
 			if e != nil {
 				return report, ErrArchive
 			}
-			_, e = io.CopyN(f, tr, h.Size)
+			destination := io.Writer(f)
+			var expected [sha256.Size]byte
+			if readBack {
+				hash := sha256.New()
+				_, e = io.CopyN(io.MultiWriter(destination, hash), tr, h.Size)
+				copy(expected[:], hash.Sum(nil))
+			} else {
+				_, e = io.CopyN(destination, tr, h.Size)
+			}
 			closeErr := f.Close()
 			if e != nil || closeErr != nil {
 				return report, ErrArchive
+			}
+			if readBack {
+				check, err := root.Open(h.Name)
+				if err != nil {
+					return report, ErrArchive
+				}
+				hash := sha256.New()
+				size, err := io.Copy(hash, io.LimitReader(&contextReader{ctx, check}, h.Size+1))
+				closeErr := check.Close()
+				if err != nil || closeErr != nil || size != h.Size || string(hash.Sum(nil)) != string(expected[:]) {
+					return report, ErrArchive
+				}
 			}
 			if e = metadata(root, h, preserveOwner, layout); e != nil {
 				return report, e

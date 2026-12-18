@@ -25,8 +25,10 @@ var preparationUUID = regexp.MustCompile(`^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-
 var preparationPassword = regexp.MustCompile(`^Cm9![a-f0-9]{64}$`)
 
 type preparationAccount struct {
-	role   string
-	secret string
+	role    string
+	secret  string
+	team    bool
+	content domain.TrialCatalogContent
 }
 
 func (s *Service) prepareMySQL(ctx context.Context, p trialEnvironment, secrets coreclient.SecretInterface) error {
@@ -40,7 +42,10 @@ func (s *Service) prepareMySQL(ctx context.Context, p trialEnvironment, secrets 
 	}
 	local := p.local()
 	uuid := sourceUUID
-	accounts := []preparationAccount{{role: "source", secret: local.SourceReadSecret}}
+	accounts := []preparationAccount{{
+		role: "source", secret: local.SourceReadSecret, team: len(p.Source.teamSources()) != 0 || p.Source.LiteSiteSnapshotUID != "",
+		content: p.Source.catalogContent(),
+	}}
 	if p.Side == "target" {
 		if !strings.HasPrefix(database, "cm_drill_trial_") || !preparationUUID.MatchString(targetUUID) || sourceUUID == targetUUID || s.value("RESTORE_ISOLATED") != "true" {
 			return errors.New("trial preparation target SQL isolation mismatch")
@@ -152,7 +157,7 @@ func prepareTrialAccount(ctx context.Context, conn *sql.Conn, owner *mysql.Confi
 	grants := []string{"SELECT, INSERT, UPDATE, DELETE ON " + quotedDB + ".*"}
 	if account.role == "source" {
 		grants = nil
-		for _, table := range domain.TrialSourceTables() {
+		for _, table := range domain.TrialRegisteredSourceTables(account.team, account.content) {
 			grants = append(grants, "SELECT ON `"+owner.DBName+"`.`"+table+"`")
 		}
 	} else if account.role == "read" {
@@ -177,7 +182,7 @@ func prepareTrialAccount(ctx context.Context, conn *sql.Conn, owner *mysql.Confi
 	target := domain.DrillTarget{Database: owner.DBName, ServerUUID: uuid, CheckIsolation: func(ctx context.Context) error { return ctx.Err() }}
 	switch account.role {
 	case "source":
-		err = domain.CheckTrialSource(ctx, reader, owner.DBName, uuid)
+		err = domain.CheckTrialRegisteredSource(ctx, reader, owner.DBName, uuid, account.content)
 	case "read":
 		err = domain.CheckTrialTargetReader(ctx, reader, target)
 		if err == nil {

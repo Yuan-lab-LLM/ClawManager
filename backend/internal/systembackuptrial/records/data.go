@@ -10,13 +10,15 @@ import (
 )
 
 var (
-	ErrSchema        = errors.New("unsupported users/instances schema")
-	ErrData          = errors.New("invalid users/instances data")
-	ErrCapacity      = errors.New("users/instances capture capacity exceeded")
-	ErrDatabase      = errors.New("users/instances database operation failed")
-	ErrIsolation     = errors.New("restore target isolation not verified")
-	ErrNotEmpty      = errors.New("restore target contains non-bootstrap data")
-	ErrNormalization = errors.New("required normalization adapter unavailable or failed")
+	ErrSchema              = errors.New("unsupported users/instances schema")
+	ErrData                = errors.New("invalid users/instances data")
+	ErrCapacity            = errors.New("users/instances capture capacity exceeded")
+	ErrDatabase            = errors.New("users/instances database operation failed")
+	ErrIsolation           = errors.New("restore target isolation not verified")
+	ErrNotEmpty            = errors.New("restore target contains non-bootstrap data")
+	ErrLiteSiteNotStopped  = errors.New("Lite site backup requires stopped instances with no in-flight writes")
+	ErrLiteSiteTeamMembers = errors.New("Lite site backup cannot include Team members")
+	ErrNormalization       = errors.New("required normalization adapter unavailable or failed")
 )
 
 // Cell preserves NULL versus empty and raw MySQL representations (including

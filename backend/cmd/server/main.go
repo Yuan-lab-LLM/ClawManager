@@ -186,6 +186,14 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to initialize object storage: %v", err)
 	}
+	skillStorageService := objectStorageService
+	if root := trial.RuntimeSkillHubPath(); root != "" {
+		skillStorageService, err = services.NewObjectStorageService(config.ObjectStorageConfig{LocalFallback: root})
+		if err != nil {
+			log.Fatalf("Failed to initialize restored Skill Hub storage: %v", err)
+		}
+	}
+	trial.SetSkillHubSource(services.SkillBackupObjectReader(skillStorageService))
 	observationObjects, err := configureDatabaseMaintenance(database, objectStorageService)
 	if err != nil {
 		log.Fatalf("Failed to configure durable database maintenance: %v", err)
@@ -420,7 +428,7 @@ func main() {
 	services.ConfigureWorkspaceUpgradeGuard(baseWorkspaceFileService, runtimeUpgradeService)
 	workspaceFileService := services.WithWorkspaceUpgradeGuard(baseWorkspaceFileService, instanceRepo, false)
 	runtimeWorkspaceFileService := services.WithWorkspaceUpgradeGuard(services.NewRuntimeWorkspaceFileService(workspaceFileAuditRepo, repository.NewWorkspaceWriteRepository(database)), instanceRepo, true)
-	skillService := services.NewSkillService(skillRepo, instanceRepo, userRepo, instanceCommandService, instanceCommandRepo, objectStorageService, skillScannerClient)
+	skillService := services.NewSkillService(skillRepo, instanceRepo, userRepo, instanceCommandService, instanceCommandRepo, skillStorageService, skillScannerClient)
 	materializeJobRepo := repository.NewSkillPackageMaterializeJobRepository(database)
 	materializeService := services.NewSkillPackageMaterializeService(materializeJobRepo, skillRepo, services.SkillServiceAsMaterializer(skillService))
 	services.ConfigureSkillPackageMaterialize(skillService, materializeService)
@@ -433,7 +441,7 @@ func main() {
 		cfg.SkillMaterialize.Enabled,
 	)
 	services.ConfigureSkillRuntimeSync(skillService, bindingRepo, runtimePodRepo, runtimeAgentClient)
-	securityScanService := services.NewSecurityScanService(securityScanRepo, skillRepo, objectStorageService, skillScannerClient)
+	securityScanService := services.NewSecurityScanService(securityScanRepo, skillRepo, skillStorageService, skillScannerClient)
 	ownerStore := &ownerrecords.Store{Session: database, HistoryRoot: cfg.Runtime.WorkspaceRoot, Availability: db.OwnerAnalyticsAvailable}
 	services.ConfigureOwnerHistoryNFSIO(ownerStore, cfg.Runtime.SandboxProfile)
 	gatewayCoordinationRedisURL := strings.TrimSpace(os.Getenv("GATEWAY_RATE_LIMIT_REDIS_URL"))

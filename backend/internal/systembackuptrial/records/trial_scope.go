@@ -11,6 +11,8 @@ import (
 
 const maxTrialSelection = 256
 const trialOptionPageSize = 100
+const MaxTrialLiteSelection = 8192
+const trialLiteOptionPageSize = 500
 
 var ErrTrialScope = errors.New("trial backup scope is invalid or changed")
 
@@ -25,7 +27,15 @@ type TrialScope struct {
 }
 
 func (s TrialScope) Valid() bool {
-	if len(s.UserIDs)+len(s.Instances) == 0 || len(s.UserIDs) > maxTrialSelection || len(s.Instances) > maxTrialSelection {
+	return s.valid(maxTrialSelection)
+}
+
+func (s TrialScope) ValidLite() bool {
+	return s.valid(MaxTrialLiteSelection)
+}
+
+func (s TrialScope) valid(limit int) bool {
+	if len(s.UserIDs)+len(s.Instances) == 0 || len(s.UserIDs) > limit || len(s.Instances) > limit {
 		return false
 	}
 	users := make(map[int64]bool)
@@ -76,10 +86,15 @@ func (s TrialScope) predicates() map[string]capturePredicate {
 			args:   slices.Concat(args, joined.args),
 		}
 	}
+	predicates := trialStartupPredicates(joined)
+	predicates["users"] = owners("id")
+	predicates["user_quotas"] = owners("user_id")
+	predicates["instances"] = capturePredicate{clause: " WHERE " + instance.clause, args: instance.args}
+	return predicates
+}
+
+func trialStartupPredicates(joined capturePredicate) map[string]capturePredicate {
 	return map[string]capturePredicate{
-		"users":       owners("id"),
-		"user_quotas": owners("user_id"),
-		"instances":   {clause: " WHERE " + instance.clause, args: instance.args},
 		"openclaw_injection_snapshots": {
 			clause: " WHERE EXISTS (SELECT 1 FROM instances i WHERE i.openclaw_config_snapshot_id = openclaw_injection_snapshots.id AND " + joined.clause + ")",
 			args:   joined.args,
@@ -132,7 +147,45 @@ func captureSelectedTrial(ctx context.Context, db *sql.DB, limits Limits, databa
 	return snapshot, ValidateTrial(snapshot)
 }
 
+// CaptureTrialCatalogs captures optional catalogs and their account dependencies
+// within the same transaction as the selected business records.
+func CaptureTrialCatalogs(ctx context.Context, db *sql.DB, limits Limits, database, uuid string, selection *TrialScope, claims []TrialInstancePVC, content TrialCatalogContent) (Snapshot, error) {
+	predicates := trialPredicates
+	if selection != nil {
+		switch {
+		case len(selection.UserIDs)+len(selection.Instances) == 0 && len(claims) == 0:
+			predicates = catalogOnlyPredicates()
+		case selection.Valid():
+			predicates = selection.predicates()
+		default:
+			return Snapshot{}, ErrTrialScope
+		}
+	}
+	snapshot, err := captureTrialProjection(ctx, db, limits, database, uuid, predicates, claims, content)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if selection != nil && selection.Valid() {
+		if err := matchTrialScopeWithDependencies(snapshot, *selection, content.SkillHub, false); err != nil {
+			return Snapshot{}, err
+		}
+	}
+	if content.Resources {
+		if err := normalizeTrialResourceArchive(snapshot); err != nil {
+			return Snapshot{}, err
+		}
+	}
+	if err := normalizeExtendedCatalogArchive(snapshot); err != nil {
+		return Snapshot{}, err
+	}
+	return snapshot, ValidateTrial(snapshot)
+}
+
 func matchTrialScope(snapshot Snapshot, selection TrialScope) error {
+	return matchTrialScopeWithDependencies(snapshot, selection, false, false)
+}
+
+func matchTrialScopeWithDependencies(snapshot Snapshot, selection TrialScope, addUsers, addInstances bool) error {
 	owners := make(map[string]bool)
 	requested := make(map[string]string)
 	for _, id := range selection.UserIDs {
@@ -143,43 +196,50 @@ func matchTrialScope(snapshot Snapshot, selection TrialScope) error {
 		owners[owner] = true
 		requested[strconv.FormatInt(choice.ID, 10)] = owner
 	}
+	actualOwners := make(map[string]bool)
+	matchingUsers, matchingInstances := 0, 0
 	admin := false
 	for _, table := range snapshot.Tables {
 		switch table.Name {
 		case "users":
-			if len(table.Rows) != len(owners) {
-				return ErrTrialScope
-			}
 			for _, row := range table.Rows {
-				if !owners[row["id"].String()] {
+				id := row["id"].String()
+				actualOwners[id] = true
+				if owners[id] {
+					matchingUsers++
+				} else if !addUsers {
 					return ErrTrialScope
 				}
 				admin = admin || (row["role"].String() == "admin" && row["is_active"].String() == "1")
 			}
 		case "instances":
-			if len(table.Rows) != len(requested) {
-				return ErrTrialScope
-			}
 			for _, row := range table.Rows {
 				owner, ok := requested[row["id"].String()]
-				if !ok || owner != row["user_id"].String() {
+				if (ok && owner != row["user_id"].String()) || (!ok && !addInstances) {
 					return ErrTrialScope
 				}
+				if ok {
+					matchingInstances++
+				}
 			}
+		}
+	}
+	if !admin || matchingUsers != len(owners) || matchingInstances != len(requested) {
+		return ErrTrialScope
+	}
+	for _, table := range snapshot.Tables {
+		switch table.Name {
 		case "instance_desired_state", "instance_config_revisions":
 			column := "updated_by"
 			if table.Name == "instance_config_revisions" {
 				column = "published_by"
 			}
 			for _, row := range table.Rows {
-				if !row[column].Null && !owners[row[column].String()] {
+				if !row[column].Null && !actualOwners[row[column].String()] {
 					row[column] = Cell{Null: true}
 				}
 			}
 		}
-	}
-	if !admin {
-		return ErrTrialScope
 	}
 	return nil
 }
@@ -291,27 +351,34 @@ func matchesTrialProInstance(row Row, choice TrialInstanceChoice, runtime string
 		row["runtime_type"].String() == "desktop" && row["mount_path"].String() == "/config"
 }
 
-func ListTrialOptions(ctx context.Context, db *sql.DB, database, uuid string, afterUser, afterInstance int64) (TrialOptions, error) {
+func ListTrialOptions(ctx context.Context, db *sql.DB, database, uuid string, afterUser, afterInstance int64, lite bool) (TrialOptions, error) {
 	var options TrialOptions
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return options, ErrDatabase
 	}
 	defer conn.Close()
-	if err := trialSourceSession(ctx, conn, database, uuid); err != nil {
+	if err := checkSourceGrants(ctx, conn, database, uuid, lite, TrialCatalogContent{}); err != nil {
 		return options, err
 	}
-	return readTrialOptions(ctx, conn, afterUser, afterInstance)
+	return readTrialOptions(ctx, conn, afterUser, afterInstance, lite)
 }
 
-func readTrialOptions(ctx context.Context, conn *sql.Conn, afterUser, afterInstance int64) (TrialOptions, error) {
+func readTrialOptions(ctx context.Context, conn *sql.Conn, afterUser, afterInstance int64, lite bool) (TrialOptions, error) {
 	out := TrialOptions{Users: []TrialUserOption{}, Instances: []TrialInstanceOption{}}
+	pageSize, instanceWhere := trialOptionPageSize, "i.id > ?"
+	if lite {
+		pageSize = trialLiteOptionPageSize
+		instanceWhere += ` AND i.instance_mode='lite' AND i.owner IS NULL
+			AND i.type IN ('hermes','openclaw','opencode','deepseek-harness','workbuddy')
+			AND NOT EXISTS (SELECT 1 FROM team_members m WHERE m.instance_id=i.id AND m.status<>'deleted')`
+	}
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return out, ErrDatabase
 	}
 	defer tx.Rollback()
-	users, err := tx.QueryContext(ctx, "SELECT id, username, COALESCE(role = 'admin' AND is_active = 1, 0) FROM users WHERE id > ? ORDER BY id LIMIT ?", afterUser, trialOptionPageSize+1)
+	users, err := tx.QueryContext(ctx, "SELECT id, username, COALESCE(role = 'admin' AND is_active = 1, 0) FROM users WHERE id > ? ORDER BY id LIMIT ?", afterUser, pageSize+1)
 	if err != nil {
 		return out, ErrDatabase
 	}
@@ -321,7 +388,7 @@ func readTrialOptions(ctx context.Context, conn *sql.Conn, afterUser, afterInsta
 		if err := users.Scan(&option.ID, &option.Name, &option.Admin); err != nil {
 			return out, ErrDatabase
 		}
-		if len(out.Users) == trialOptionPageSize {
+		if len(out.Users) == pageSize {
 			out.NextUserID = out.Users[len(out.Users)-1].ID
 			break
 		}
@@ -332,7 +399,7 @@ func readTrialOptions(ctx context.Context, conn *sql.Conn, afterUser, afterInsta
 	}
 	instances, err := tx.QueryContext(ctx, `SELECT i.id, i.user_id, i.name, COALESCE(i.type, ''), COALESCE(i.instance_mode, ''),
 		COALESCE(u.role = 'admin' AND u.is_active = 1, 0) FROM instances i LEFT JOIN users u ON u.id = i.user_id
-		WHERE i.id > ? ORDER BY i.id LIMIT ?`, afterInstance, trialOptionPageSize+1)
+		WHERE `+instanceWhere+` ORDER BY i.id LIMIT ?`, afterInstance, pageSize+1)
 	if err != nil {
 		return out, ErrDatabase
 	}
@@ -342,7 +409,7 @@ func readTrialOptions(ctx context.Context, conn *sql.Conn, afterUser, afterInsta
 		if err := instances.Scan(&option.ID, &option.UserID, &option.Name, &option.Type, &option.Mode, &option.OwnerAdmin); err != nil {
 			return out, ErrDatabase
 		}
-		if len(out.Instances) == trialOptionPageSize {
+		if len(out.Instances) == pageSize {
 			out.NextInstanceID = out.Instances[len(out.Instances)-1].ID
 			break
 		}

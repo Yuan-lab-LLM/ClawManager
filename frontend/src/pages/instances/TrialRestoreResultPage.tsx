@@ -5,6 +5,7 @@ import { isAxiosError } from 'axios';
 import { Link } from 'react-router-dom';
 import UserLayout from '../../components/UserLayout';
 import { useI18n } from '../../contexts/I18nContext';
+import { getIEIRuntimePresentation, ownerRuntimeLogos } from '../../lib/ieiRuntimeCatalog';
 import { useAuthStore } from '../../stores/authStore';
 import { instanceService } from '../../services/instanceService';
 import { canOpenRestoredSessionDirectly, getTrialRuntimeResult, restoredInstanceURL, type TrialRestoredInstance, type TrialRestoredSession } from '../../services/trialRuntimeResult';
@@ -99,20 +100,24 @@ function RestoreInstanceCard({ instance, scope, userID, zh }: { instance: TrialR
   }
 
   const name = instance.name || instance.runtime;
-  return <li className="app-panel min-w-0 space-y-3 p-4">
-    <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1">
-      <h2 className="flex min-w-0 max-w-full items-baseline gap-1 text-base font-semibold">
-        <span className="truncate" title={name}>{name}</span>
-        <span className="shrink-0">#{id}</span>
-      </h2>
-      <span className="text-sm text-[var(--cm-muted)]">{instance.runtime} · {instance.mode === 'pro' ? 'Pro' : 'Lite'}</span>
-    </div>
-    <div className="flex flex-wrap items-center gap-2" aria-live="polite">
-      <Badge appearance="tint" color="success">{zh ? '数据已恢复' : 'Data restored'}</Badge>
-      <Badge appearance="tint" color={ready ? 'success' : current === 'error' || status.isError ? 'danger' : 'informative'}>{stateText}</Badge>
+  const runtime = getIEIRuntimePresentation(instance.runtime);
+  const logo = ownerRuntimeLogos[runtime.id];
+  return <li className="app-panel flex min-w-0 flex-col gap-3 p-4">
+    <div className="flex min-w-0 items-start gap-3">
+      {logo && <img src={logo} alt="" width={32} height={32} className="mt-0.5 size-8 shrink-0 object-contain" />}
+      <div className="min-w-0 flex-1 space-y-1">
+        <h3 className="flex min-w-0 items-baseline gap-2 font-semibold text-[var(--cm-ink)]">
+          <span className="truncate" title={name}>{name}</span>
+          <span className="shrink-0 text-sm font-normal text-[var(--cm-muted)]">#{id}</span>
+        </h3>
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-[var(--cm-muted)]">
+          <span>{runtime.name} · {instance.mode === 'pro' ? 'Pro' : 'Lite'}</span>
+          <span aria-live="polite"><Badge appearance="tint" color={ready ? 'success' : current === 'error' || status.isError ? 'danger' : 'informative'}>{stateText}</Badge></span>
+        </div>
+      </div>
     </div>
     <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-      {(canStart || starting || current === 'creating') && <Button appearance="primary" disabled={!canStart} onClick={() => start.mutate()} className="max-md:!min-h-11">
+      {(canStart || starting || current === 'creating') && <Button appearance="secondary" disabled={!canStart} onClick={() => start.mutate()} className="max-md:!min-h-11">
         {start.isPending && <Spinner size="tiny" className="mr-2" />}
         {zh ? '启动实例' : 'Start instance'}
       </Button>}
@@ -138,15 +143,15 @@ function RestoreInstanceList({ instances, scope, userID, zh }: { instances: Tria
   const pageCount = Math.ceil(instances.length / pageSize);
   const activePage = Math.min(page, pageCount - 1);
   return <>
-    <ul className="m-0 grid min-w-0 list-none gap-4 p-0 xl:grid-cols-2">
+    <ul className="m-0 grid min-w-0 list-none items-start gap-3 p-0 lg:grid-cols-2 2xl:grid-cols-3">
       {instances.slice(activePage * pageSize, (activePage + 1) * pageSize).map((instance) => (
         <RestoreInstanceCard key={instance.instance_id} instance={instance} scope={scope} userID={userID} zh={zh} />
       ))}
     </ul>
     {pageCount > 1 && <div className="flex flex-wrap items-center justify-end gap-2">
       <span aria-live="polite">{activePage + 1} / {pageCount}</span>
-      <Button disabled={activePage === 0} onClick={() => setPage(activePage - 1)}>{zh ? '上一页' : 'Previous'}</Button>
-      <Button disabled={activePage + 1 === pageCount} onClick={() => setPage(activePage + 1)}>{zh ? '下一页' : 'Next'}</Button>
+      <Button className="max-md:!min-h-11" disabled={activePage === 0} onClick={() => setPage(activePage - 1)}>{zh ? '上一页' : 'Previous'}</Button>
+      <Button className="max-md:!min-h-11" disabled={activePage + 1 === pageCount} onClick={() => setPage(activePage + 1)}>{zh ? '下一页' : 'Next'}</Button>
     </div>}
   </>;
 }
@@ -157,7 +162,19 @@ export default function TrialRestoreResultPage() {
   const title = zh ? '恢复结果' : 'Restore results';
   const userID = useAuthStore((state) => state.user?.id);
   const result = useQuery({ queryKey: ['trial-runtime-result', userID], queryFn: ({ signal }) => getTrialRuntimeResult(signal), enabled: !!userID, retry: false });
-  const scope = result.data && (result.data.restore_run_id || result.data.backup_id);
+  const data = result.data;
+  const scope = data && (data.restore_run_id || data.backup_id);
+  const teams = data?.teams?.length ? data.teams : data?.team ? [data.team] : [];
+  const resourceLinks = [
+    ...(data?.ai_gateway ? [{ to: '/admin/ai-gateway', label: zh ? 'AI 网关' : 'AI Gateway' }] : []),
+    ...(data?.skill_hub ? [{ to: '/skill-hub', label: 'Skill Hub' }] : []),
+    ...(data?.resources ? [
+      { to: '/admin/settings', label: zh ? '平台设置' : 'Platform settings' },
+      { to: '/admin/security/reports', label: zh ? '扫描报告' : 'Scan reports' },
+      { to: '/admin/secplane/trust/egress-private', label: zh ? '出站例外' : 'Egress exceptions' },
+    ] : []),
+  ];
+  const hasResources = teams.length > 0 || resourceLinks.length > 0;
 
   return <UserLayout title={title}>
     <section aria-label={title} className="space-y-4">
@@ -166,9 +183,31 @@ export default function TrialRestoreResultPage() {
         <p>{zh ? '无法读取恢复结果。' : 'Could not load the restore results.'}</p>
         <button type="button" className="app-button-secondary max-md:min-h-11" onClick={() => void result.refetch()}>{zh ? '重试' : 'Retry'}</button>
       </div>}
-      {result.data?.instances.length === 0 && <p>{zh ? '当前账号没有可查看的恢复实例。' : 'There are no restored instances available to this account.'}</p>}
-      {userID && scope && result.data && result.data.instances.length > 0 &&
-        <RestoreInstanceList key={userID + ':' + scope} instances={result.data.instances} scope={scope} userID={userID} zh={zh} />}
+      {data && <Badge appearance="tint" color="success">
+        {zh ? '隔离运行入口已启用' : 'Isolated runtime access enabled'}
+      </Badge>}
+      {hasResources && <section className="app-panel min-w-0 space-y-2 p-4" aria-labelledby="restored-resources-heading">
+        <h2 id="restored-resources-heading" className="text-base font-semibold text-[var(--cm-ink)]">{zh ? '已恢复的资源' : 'Restored resources'}</h2>
+        <ul className="m-0 flex min-w-0 list-none flex-wrap items-center gap-x-5 gap-y-1 p-0 text-sm">
+          {teams.map((team) => <li key={team.team_id} className="min-w-0 max-w-full">
+            <Link className={textLink} to={`/teams/${team.team_id}`}
+              aria-label={zh ? `打开恢复的团队 ${team.name} #${team.team_id}` : `Open restored team ${team.name} #${team.team_id}`}>
+              <span className="truncate" title={team.name}>{team.name}</span>
+            </Link>
+          </li>)}
+          {resourceLinks.map(({ to, label }) => <li key={to}><Link className={textLink} to={to}>{label}</Link></li>)}
+        </ul>
+      </section>}
+      {data && !hasResources && data.instances.length === 0 && <p className="app-panel p-4 text-sm text-[var(--cm-muted)]">
+        {zh ? '当前账号没有可查看的恢复结果。' : 'There are no restore results available to this account.'}
+      </p>}
+      {userID && scope && data && data.instances.length > 0 && <section aria-labelledby="restored-instances-heading" className="space-y-3">
+        <div className="flex flex-wrap items-center gap-x-2">
+          <h2 id="restored-instances-heading" className="text-base font-semibold text-[var(--cm-ink)]">{zh ? '已恢复的实例' : 'Restored instances'}</h2>
+          <span className="text-sm tabular-nums text-[var(--cm-muted)]">{data.instances.length.toLocaleString(locale)}</span>
+        </div>
+        <RestoreInstanceList key={userID + ':' + scope} instances={data.instances} scope={scope} userID={userID} zh={zh} />
+      </section>}
     </section>
   </UserLayout>;
 }

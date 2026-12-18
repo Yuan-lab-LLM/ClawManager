@@ -20,7 +20,16 @@ export interface TrialRestoredInstance {
 }
 
 export async function getTrialRuntimeResult(signal?: AbortSignal) {
-  const { data } = await api.get<{ backup_id: string; restore_run_id?: string; instances: TrialRestoredInstance[] }>('/trial-runtime/result', { signal });
+  const { data } = await api.get<{
+    backup_id: string;
+    restore_run_id?: string;
+    instances: TrialRestoredInstance[];
+    team?: { team_id: number; name: string };
+    teams?: { team_id: number; name: string }[];
+    ai_gateway?: boolean;
+    skill_hub?: boolean;
+    resources?: boolean;
+  }>('/trial-runtime/result', { signal });
   return data;
 }
 

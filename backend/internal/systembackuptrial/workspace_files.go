@@ -246,17 +246,21 @@ func (s *Service) openWorkspaceTarget() (*os.Root, error) {
 }
 
 func verifyWorkspaceFiles(ctx context.Context, mount *os.Root, m workspaceManifest, archive []byte) error {
-	root, err := openWorkspaceDirectory(mount, m.location())
+	return verifyWorkspaceAt(ctx, mount, m.location(), m.workspaceFileReceipt, archive)
+}
+
+func verifyWorkspaceAt(ctx context.Context, mount *os.Root, location string, receipt workspaceFileReceipt, archive []byte) error {
+	root, err := openWorkspaceDirectory(mount, location)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-	return verifyWorkspaceArchive(ctx, root, m, archive)
+	return verifyWorkspaceArchive(ctx, root, receipt, archive)
 }
 
-func verifyWorkspaceArchive(ctx context.Context, root *os.Root, m workspaceManifest, archive []byte) error {
+func verifyWorkspaceArchive(ctx context.Context, root *os.Root, receipt workspaceFileReceipt, archive []byte) error {
 	report, err := workspace.Verify(ctx, root, bytes.NewReader(archive), workspaceFileLimits, true)
-	if err != nil || report.Files != m.Entries || report.Bytes != m.Bytes {
+	if err != nil || report.Files != receipt.Entries || report.Bytes != receipt.Bytes {
 		return errWorkspaceFiles
 	}
 	return nil
@@ -326,14 +330,18 @@ func workspacePublishDestination(mount *os.Root, m workspaceManifest) (workspace
 	if !m.workspaceSelection.valid() || !supportedWorkspaceRuntime(m.Runtime) {
 		return workspaceDestination{}, errWorkspaceFiles
 	}
-	parent, err := openWorkspaceDirectory(mount, m.instanceLocation())
+	return workspaceDestinationAt(mount, m.instanceLocation(), m.RelativeDir)
+}
+
+func workspaceDestinationAt(mount *os.Root, base, relative string) (workspaceDestination, error) {
+	parent, err := openWorkspaceDirectory(mount, base)
 	if errors.Is(err, fs.ErrNotExist) {
 		return workspaceDestination{}, errWorkspaceInstanceMissing
 	}
 	if err != nil {
 		return workspaceDestination{}, errWorkspaceFiles
 	}
-	segments := strings.Split(m.RelativeDir, "/")
+	segments := strings.Split(relative, "/")
 	for i, name := range segments {
 		info, err := parent.Lstat(name)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -374,10 +382,21 @@ func prepareWorkspaceLeaf(parent, stage *os.Root, nested string) (*os.Root, erro
 }
 
 func restoreWorkspaceFiles(ctx context.Context, mount *os.Root, m workspaceManifest, archive []byte) error {
-	if err := verifyWorkspaceFiles(ctx, mount, m, archive); !errors.Is(err, fs.ErrNotExist) {
+	if !m.workspaceSelection.valid() || !supportedWorkspaceRuntime(m.Runtime) {
+		return errWorkspaceFiles
+	}
+	return restoreWorkspaceAt(ctx, mount, m.instanceLocation(), m.RelativeDir, m.workspaceFileReceipt, archive)
+}
+
+func restoreWorkspaceAt(ctx context.Context, mount *os.Root, base, relative string, receipt workspaceFileReceipt, archive []byte) error {
+	location := relative
+	if base != "." {
+		location = base + "/" + relative
+	}
+	if err := verifyWorkspaceAt(ctx, mount, location, receipt, archive); !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	destination, err := workspacePublishDestination(mount, m)
+	destination, err := workspaceDestinationAt(mount, base, relative)
 	if err != nil {
 		return err
 	}
@@ -401,7 +420,7 @@ func restoreWorkspaceFiles(ctx context.Context, mount *os.Root, m workspaceManif
 	if _, err := workspace.Restore(ctx, leaf, bytes.NewReader(archive), workspaceFileLimits, true); err != nil {
 		return fmt.Errorf("%w: extract staged files: %v", errWorkspaceFiles, err)
 	}
-	if err := verifyWorkspaceArchive(ctx, leaf, m, archive); err != nil {
+	if err := verifyWorkspaceArchive(ctx, leaf, receipt, archive); err != nil {
 		return fmt.Errorf("%w: staged file readback differs", errWorkspaceFiles)
 	}
 	if err := syncWorkspaceStage(ctx, stage); err != nil {
@@ -413,7 +432,7 @@ func restoreWorkspaceFiles(ctx context.Context, mount *os.Root, m workspaceManif
 	if err := publishWorkspaceFiles(root, staging, destination.name); errors.Is(err, fs.ErrExist) {
 		// A concurrent or interrupted restore may already have published. Only
 		// the independently verified, identical directory can complete this run.
-		if err := verifyWorkspaceFiles(ctx, mount, m, archive); err != nil {
+		if err := verifyWorkspaceAt(ctx, mount, location, receipt, archive); err != nil {
 			return errWorkspaceFiles
 		}
 	} else if err != nil {
@@ -423,12 +442,15 @@ func restoreWorkspaceFiles(ctx context.Context, mount *os.Root, m workspaceManif
 }
 
 func syncWorkspaceStage(ctx context.Context, stage *os.Root) error {
-	return fs.WalkDir(stage.FS(), ".", func(name string, _ fs.DirEntry, err error) error {
+	return fs.WalkDir(stage.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			return nil
 		}
 		file, err := stage.Open(name)
 		if err != nil {

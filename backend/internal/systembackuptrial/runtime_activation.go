@@ -7,10 +7,12 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,11 +25,14 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	appsclient "k8s.io/client-go/kubernetes/typed/apps/v1"
+	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
 )
 
 const runtimeActivationHash = "SYSTEM_BACKUP_TRIAL_RUNTIME_ACTIVATION_SHA256"
 const runtimeActivationDigest = "RUNTIME_EXPECTED_CIPHERTEXT_SHA256"
 const runtimeDSNMount = "/var/run/trial-runtime"
+
+var errTrialActivationWorkspace = errors.New("trial runtime workspace claim is not ready")
 
 type trialRuntimeDeployment struct {
 	Deployment         string    `json:"deployment"`
@@ -122,19 +127,28 @@ func (s *Service) handleActivateRuntime(c *gin.Context) {
 		return
 	}
 	profile := *environment.Profile
+	if err := s.checkTrialTargetReset(profile); err != nil {
+		c.JSON(http.StatusConflict, gin.H{"code": category(err)})
+		return
+	}
 	bundle, err := s.readRestoreArtifact(ctx, id)
 	if err != nil || bundle.ciphertextSHA256 != request.CiphertextSHA256 {
 		bundle.clearContent()
 		c.JSON(http.StatusConflict, gin.H{"code": "trial_activation_artifact_changed"})
 		return
 	}
+	team := bundle.manifest.isTeamBackup()
 	bundle.clearContent()
 	database, err := s.databaseConfig("RESTORE_READ")
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"code": "trial_activation_unavailable"})
 		return
 	}
-	if s.activateRuntimeDeployment(ctx, profile, database.DBName, id, request) != nil {
+	if err := s.activateRuntimeDeployment(ctx, profile, database.DBName, id, request, team); err != nil {
+		if errors.Is(err, errTrialActivationWorkspace) {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"code": "trial_activation_workspace_unavailable"})
+			return
+		}
 		c.JSON(http.StatusServiceUnavailable, gin.H{"code": "trial_activation_unavailable"})
 		return
 	}
@@ -142,11 +156,23 @@ func (s *Service) handleActivateRuntime(c *gin.Context) {
 	c.JSON(http.StatusAccepted, gin.H{"backup_id": id, "namespace": profile.Target.Namespace})
 }
 
-func (s *Service) activateRuntimeDeployment(ctx context.Context, profile trialEnvironment, database, backup string, request runtimeActivationRequest) error {
+func (s *Service) activateRuntimeDeployment(ctx context.Context, profile trialEnvironment, database, backup string, request runtimeActivationRequest, team bool) error {
 	target := profile.Target
 	config, err := inClusterEnvironmentConfig(target.Namespace)
 	if err != nil {
 		return err
+	}
+	if team {
+		// Model and pool availability is checked when starting a member. The
+		// restored management entry must be usable to configure those dependencies.
+		client, err := coreclient.NewForConfig(config)
+		if err != nil {
+			return err
+		}
+		claims := client.PersistentVolumeClaims(target.Namespace)
+		if checkRestoreStartVolume(ctx, claims, target.WorkspaceClaim, target.WorkspaceStorageClass, "lite").Code != "workspace_bound" {
+			return errTrialActivationWorkspace
+		}
 	}
 	client, err := appsclient.NewForConfig(config)
 	if err != nil {
@@ -196,10 +222,19 @@ func runtimeDeploymentPatch(profile trialEnvironment, deployment *apps.Deploymen
 		return nil, errConfig
 	}
 	container := pod.Containers[index]
+	mode := int32(0o440)
+	dsnVolume := core.Volume{Name: "trial-runtime-dsn", VolumeSource: core.VolumeSource{Secret: &core.SecretVolumeSource{
+		SecretName: target.RuntimeSecret, DefaultMode: &mode, Items: []core.KeyToPath{{Key: "dsn", Path: "dsn"}},
+	}}}
+	dsnMount := core.VolumeMount{Name: dsnVolume.Name, MountPath: runtimeDSNMount, ReadOnly: true}
+	var volumeExists, mountExists bool
 	workspace := ""
 	for _, volume := range pod.Volumes {
-		if volume.Name == "trial-runtime-dsn" {
-			return nil, errConfig
+		if volume.Name == dsnVolume.Name {
+			if volumeExists || !reflect.DeepEqual(volume, dsnVolume) {
+				return nil, errConfig
+			}
+			volumeExists = true
 		}
 		if claim := volume.PersistentVolumeClaim; claim != nil && claim.ClaimName == target.WorkspaceClaim && !claim.ReadOnly {
 			for _, mount := range container.VolumeMounts {
@@ -212,8 +247,15 @@ func runtimeDeploymentPatch(profile trialEnvironment, deployment *apps.Deploymen
 			}
 		}
 	}
+	for _, mount := range container.VolumeMounts {
+		if mount.MountPath == dsnMount.MountPath || mount.Name == dsnMount.Name {
+			if mountExists || !volumeExists || !reflect.DeepEqual(mount, dsnMount) {
+				return nil, errConfig
+			}
+			mountExists = true
+		}
+	}
 	if !filepath.IsAbs(workspace) || filepath.Clean(workspace) != workspace || filepath.Dir(workspace) == workspace ||
-		slices.ContainsFunc(container.VolumeMounts, func(m core.VolumeMount) bool { return m.MountPath == runtimeDSNMount }) ||
 		slices.ContainsFunc(container.Env, func(e core.EnvVar) bool {
 			return e.Name == runtimeActivationHash ||
 				(e.Name == "SYSTEM_BACKUP_TRIAL_RUNTIME_BACKUP_ID" && (e.Value != "" || e.ValueFrom != nil))
@@ -260,20 +302,20 @@ func runtimeDeploymentPatch(profile trialEnvironment, deployment *apps.Deploymen
 	environment = append(environment, values...)
 	const spec = "/spec/template/spec"
 	path := fmt.Sprintf("%s/containers/%d", spec, index)
-	mode := int32(0o440)
-	volume := core.Volume{Name: "trial-runtime-dsn", VolumeSource: core.VolumeSource{Secret: &core.SecretVolumeSource{
-		SecretName: target.RuntimeSecret, DefaultMode: &mode, Items: []core.KeyToPath{{Key: "dsn", Path: "dsn"}},
-	}}}
-	mount := core.VolumeMount{Name: volume.Name, MountPath: runtimeDSNMount, ReadOnly: true}
-	return json.Marshal([]struct {
+	type operation struct {
 		Op    string `json:"op"`
 		Path  string `json:"path"`
 		Value any    `json:"value"`
-	}{
+	}
+	patch := []operation{
 		{"test", "/metadata/uid", activation.UID},
 		{"test", "/metadata/resourceVersion", deployment.ResourceVersion},
-		{"add", spec + "/volumes/-", volume},
-		{"add", path + "/volumeMounts/-", mount},
-		{"add", path + "/env", environment},
-	})
+	}
+	if !volumeExists {
+		patch = append(patch, operation{"add", spec + "/volumes/-", dsnVolume})
+	}
+	if !mountExists {
+		patch = append(patch, operation{"add", path + "/volumeMounts/-", dsnMount})
+	}
+	return json.Marshal(append(patch, operation{"add", path + "/env", environment}))
 }

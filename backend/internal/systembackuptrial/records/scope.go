@@ -31,6 +31,10 @@ var trialPredicates = map[string]capturePredicate{
 func TrialSourceTables() []string { return slices.Sorted(maps.Keys(trialColumns)) }
 
 func trialSourceSession(ctx context.Context, conn *sql.Conn, database, uuid string) error {
+	return checkSourceGrants(ctx, conn, database, uuid, false, TrialCatalogContent{})
+}
+
+func checkSourceGrants(ctx context.Context, conn *sql.Conn, database, uuid string, requireTeam bool, required TrialCatalogContent) error {
 	var actual, server, role string
 	if !identifier.MatchString(database) || uuid == "" ||
 		conn.QueryRowContext(ctx, "SELECT DATABASE(), @@server_uuid, CURRENT_ROLE()").Scan(&actual, &server, &role) != nil ||
@@ -52,25 +56,40 @@ func trialSourceSession(ctx context.Context, conn *sql.Conn, database, uuid stri
 			continue
 		}
 		match := businessTableGrant.FindStringSubmatch(grant)
-		if len(match) != 3 || match[1] != database || trialColumns[match[2]] == "" || seen[match[2]] {
+		if len(match) != 3 || match[1] != database || !trialSourceTable(match[2]) || seen[match[2]] {
 			return ErrIsolation
 		}
 		seen[match[2]] = true
 	}
-	if rows.Err() != nil || len(seen) != len(trialColumns) {
+	team := seen["teams"]
+	granted := TrialCatalogContent{
+		AIGateway: seen["llm_models"], SkillHub: seen["skills"], Resources: seen["system_image_settings"],
+		OpenClawConfig: seen["openclaw_config_resources"], SiteSettings: seen["custom_team_templates"],
+	}
+	expected := TrialRegisteredSourceTables(team, granted)
+	if rows.Err() != nil || len(seen) != len(expected) || (requireTeam && !team) ||
+		(granted.OpenClawConfig && !granted.SkillHub) || (granted.SiteSettings && !granted.Resources) ||
+		(required.AIGateway && !granted.AIGateway) || (required.SkillHub && !granted.SkillHub) ||
+		(required.Resources && !granted.Resources) || (required.OpenClawConfig && !granted.OpenClawConfig) ||
+		(required.SiteSettings && !granted.SiteSettings) {
 		return ErrIsolation
+	}
+	for _, table := range expected {
+		if !seen[table] {
+			return ErrIsolation
+		}
 	}
 	return nil
 }
 
-func trialCatalog(ctx context.Context, q queryer, check func() error) ([]Table, error) {
+func projectedTrialCatalog(ctx context.Context, q queryer, check func() error, projections map[string]string) ([]Table, error) {
 	tables, err := catalogGuarded(ctx, q, check)
 	if err != nil {
 		return nil, err
 	}
-	selected := make([]Table, 0, len(trialColumns))
+	selected := make([]Table, 0, len(projections))
 	for _, t := range tables {
-		projection := trialColumns[t.Name]
+		projection := projections[t.Name]
 		if projection == "" {
 			continue
 		}
@@ -89,7 +108,7 @@ func trialCatalog(ctx context.Context, q queryer, check func() error) ([]Table, 
 				cols = append(cols, c)
 			}
 		}
-		if t.Engine != "InnoDB" || len(t.PrimaryKey) != 1 || t.PrimaryKey[0] != "id" || required != len(allowed) {
+		if t.Engine != "InnoDB" || !slices.Equal(t.PrimaryKey, trialPrimaryKeys(t.Name)) || required != len(allowed) {
 			return nil, ErrSchema
 		}
 		t.Columns = cols
@@ -97,22 +116,28 @@ func trialCatalog(ctx context.Context, q queryer, check func() error) ([]Table, 
 		t.UniqueKeys = nil
 		selected = append(selected, t)
 	}
-	if len(selected) != len(trialColumns) {
+	if len(selected) != len(projections) {
 		return nil, ErrSchema
 	}
 	return selected, nil
 }
 
 func CheckTrialSource(ctx context.Context, db *sql.DB, database, uuid string) error {
+	return CheckTrialRegisteredSource(ctx, db, database, uuid, TrialCatalogContent{})
+}
+
+func CheckTrialRegisteredSource(ctx context.Context, db *sql.DB, database, uuid string, content TrialCatalogContent) error {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return ErrDatabase
 	}
 	defer conn.Close()
-	if err := trialSourceSession(ctx, conn, database, uuid); err != nil {
+	if err := checkSourceGrants(ctx, conn, database, uuid, false, content); err != nil {
 		return err
 	}
-	_, err = trialCatalog(ctx, conn, nil)
+	projections := maps.Clone(trialColumns)
+	content.apply(projections, nil)
+	_, err = projectedTrialCatalog(ctx, conn, nil, projections)
 	return err
 }
 
@@ -194,20 +219,134 @@ func CaptureTrial(ctx context.Context, db *sql.DB, limits Limits, database, uuid
 	return snapshot, ValidateTrial(snapshot)
 }
 
+// CaptureTrialLite reads the account and Lite instance graph in a consistent
+// transaction. A custom selection narrows both the rows and the stop checks.
+func CaptureTrialLite(ctx context.Context, db *sql.DB, limits Limits, database, uuid string, selection *TrialScope, content TrialCatalogContent) (Snapshot, error) {
+	instances := capturePredicate{clause: " WHERE instance_mode='lite'"}
+	joined := capturePredicate{clause: "i.instance_mode='lite'"}
+	predicates := make(map[string]capturePredicate)
+	if selection != nil {
+		if !selection.ValidLite() {
+			return Snapshot{}, ErrTrialScope
+		}
+		predicates = selection.predicates()
+		instances.clause += " AND " + strings.TrimPrefix(predicates["instances"].clause, " WHERE ")
+		instances.args = predicates["instances"].args
+		chosen := selection.instancePredicate("i.")
+		joined.clause += " AND " + chosen.clause
+		joined.args = chosen.args
+	}
+	maps.Copy(predicates, trialStartupPredicates(joined))
+	predicates["instances"] = instances
+	projections := maps.Clone(trialColumns)
+	content.apply(projections, predicates)
+	snapshot, err := captureRows(ctx, db, limits, func(conn *sql.Conn) error {
+		return checkSourceGrants(ctx, conn, database, uuid, true, content)
+	}, func(ctx context.Context, tx *sql.Tx, check func() error) ([]Table, error) {
+		if selection == nil {
+			if err := checkUnregisteredTrialTeams(ctx, tx, nil); err != nil {
+				return nil, err
+			}
+		}
+		var hasMembers bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM team_members m
+			JOIN instances i ON i.id=m.instance_id WHERE m.status<>'deleted' AND `+joined.clause+`)`, joined.args...).Scan(&hasMembers); err != nil {
+			return nil, ErrDatabase
+		}
+		if hasMembers {
+			return nil, ErrLiteSiteTeamMembers
+		}
+		if err := checkTrialLiteStopped(ctx, tx, joined); err != nil {
+			return nil, err
+		}
+		return projectedTrialCatalog(ctx, tx, check, projections)
+	}, predicates)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if selection != nil {
+		if err := matchTrialScopeWithDependencies(snapshot, *selection, content.SkillHub, false); err != nil {
+			return Snapshot{}, err
+		}
+	}
+	if content.Resources {
+		if err := normalizeTrialResourceArchive(snapshot); err != nil {
+			return Snapshot{}, err
+		}
+	}
+	if err := normalizeExtendedCatalogArchive(snapshot); err != nil {
+		return Snapshot{}, err
+	}
+	return snapshot, ValidateTrial(snapshot)
+}
+
+func checkTrialLiteStopped(ctx context.Context, tx *sql.Tx, joined capturePredicate) error {
+	var busy bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM instances i
+		WHERE `+joined.clause+` AND (
+		i.status<>'stopped' OR EXISTS(SELECT 1 FROM instance_runtime_bindings b WHERE b.instance_id=i.id)
+		OR EXISTS(SELECT 1 FROM instance_workspace_write_intents w WHERE w.instance_id=i.id)
+		OR EXISTS(SELECT 1 FROM instance_commands c WHERE c.instance_id=i.id AND c.status IN ('pending','queued','accepted','batch_pending','dispatched','running'))
+		OR EXISTS(SELECT 1 FROM gateway_runtime_tasks g WHERE g.instance_id=i.id AND g.generation=i.runtime_generation AND g.finished=FALSE)
+		OR EXISTS(SELECT 1 FROM instance_model_activity_requests r WHERE r.instance_id=i.id AND r.generation=i.runtime_generation AND r.finished_at IS NULL)))`, joined.args...).Scan(&busy); err != nil {
+		return ErrDatabase
+	}
+	if busy {
+		return ErrLiteSiteNotStopped
+	}
+	return nil
+}
+
 func captureTrial(ctx context.Context, db *sql.DB, limits Limits, database, uuid string, predicates map[string]capturePredicate, claims []TrialInstancePVC) (Snapshot, error) {
+	return captureTrialProjection(ctx, db, limits, database, uuid, predicates, claims, TrialCatalogContent{})
+}
+
+func captureTrialProjection(ctx context.Context, db *sql.DB, limits Limits, database, uuid string, predicates map[string]capturePredicate, claims []TrialInstancePVC, content TrialCatalogContent) (Snapshot, error) {
+	projections := maps.Clone(trialColumns)
+	predicates = maps.Clone(predicates)
+	content.apply(projections, predicates)
 	return captureRows(ctx, db, limits, func(conn *sql.Conn) error {
-		return trialSourceSession(ctx, conn, database, uuid)
-	}, func(ctx context.Context, q queryer, check func() error) ([]Table, error) {
+		return checkSourceGrants(ctx, conn, database, uuid, false, content)
+	}, func(ctx context.Context, q *sql.Tx, check func() error) ([]Table, error) {
 		for _, pvc := range claims {
 			if err := checkTrialProClaim(ctx, sourceGuardedQuery{q, check}, pvc); err != nil {
 				return nil, err
 			}
 		}
-		return trialCatalog(ctx, q, check)
+		return projectedTrialCatalog(ctx, q, check, projections)
 	}, predicates)
 }
 
 func ValidateTrial(s Snapshot) error {
+	if s.Version != Version {
+		return ErrSchema
+	}
+	base, err := withoutExtendedTrialCatalogs(s)
+	if err != nil {
+		return err
+	}
+	s = base
+	if HasTrialResources(s) {
+		base, err := withoutTrialResources(s)
+		if err != nil {
+			return err
+		}
+		s = base
+	}
+	if HasTrialSkillHub(s) {
+		base, err := withoutTrialSkillHub(s)
+		if err != nil {
+			return err
+		}
+		s = base
+	}
+	if HasTrialAIGateway(s) {
+		base, err := withoutTrialGateway(s)
+		if err != nil {
+			return err
+		}
+		s = base
+	}
 	if err := validateSnapshot(s); err != nil {
 		return err
 	}
