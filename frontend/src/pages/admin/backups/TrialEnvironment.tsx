@@ -50,6 +50,7 @@ export type TrialReadiness = {
   environment?: TrialEnvironmentStatus;
   import_available?: boolean;
   reset_pending?: boolean;
+  runtime_admitted?: boolean;
   details?: ReadinessDetails;
 };
 

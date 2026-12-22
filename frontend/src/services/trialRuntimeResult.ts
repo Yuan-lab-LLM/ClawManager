@@ -14,6 +14,7 @@ export interface TrialRestoredInstance {
   name: string;
   runtime: string;
   mode: string;
+  site_workspace?: boolean;
   workspace_path?: string;
   workspace_entries?: number;
   sessions?: TrialRestoredSession[];
@@ -35,10 +36,4 @@ export async function getTrialRuntimeResult(signal?: AbortSignal) {
 
 export function canOpenRestoredSessionDirectly(instance: Pick<TrialRestoredInstance, 'runtime' | 'mode'>, session: TrialRestoredSession) {
   return instance.mode === 'lite' && (instance.runtime === 'hermes' || (instance.runtime === 'opencode' && !!session.native_path));
-}
-
-export function restoredInstanceURL(id: number, options?: { session: string } | { workspace: true }) {
-  const root = `/instances/${id}`;
-  if (!options) return root;
-  return 'session' in options ? `${root}?restoredSession=${encodeURIComponent(options.session)}` : `${root}?restoredWorkspace=1`;
 }

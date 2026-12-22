@@ -2,6 +2,7 @@ package systembackuptrial
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,7 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
-	"slices"
+
 	"time"
 
 	"clawreef/internal/middleware"
@@ -33,6 +34,12 @@ func (s *Service) Register(api *gin.RouterGroup, users repository.UserRepository
 		c.Header("Cache-Control", "no-store")
 		c.JSON(http.StatusOK, s.readiness(c.Request.Context()))
 	})
+	admin.GET("/history", s.history)
+	admin.GET("/history/:id", s.history)
+	admin.POST("/history/:id/verify", s.history)
+	admin.PUT("/history/:id", s.editHistory)
+	admin.DELETE("/history/:id", s.deleteArchive)
+	admin.POST("/history/:id/retry", s.retryBackup)
 	admin.GET("/task", func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
 		s.mu.Lock()
@@ -50,63 +57,8 @@ func (s *Service) Register(api *gin.RouterGroup, users repository.UserRepository
 	admin.GET("/backups/:id/transfer", s.handleExport)
 	admin.POST("/backups/:id/transfer-ticket", s.handleDownloadTicket)
 	admin.POST("/artifacts/import", s.handleImport)
-	admin.POST("/backups", func(c *gin.Context) {
-		selection, err := readBackupSelection(c)
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"code": "invalid_backup_scope"})
-			return
-		}
-		environment := s.environment(c.Request.Context(), false)
-		if selection != nil && environment.Profile == nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{"code": "trial_environment_source"})
-			return
-		}
-		if missing := environment.missing("source"); missing != "" {
-			c.JSON(http.StatusServiceUnavailable, Readiness{Missing: []string{missing}})
-			return
-		}
-		if selection != nil {
-			source := environment.Profile.Source
-			var teamID int64
-			if source.TeamBackup != nil {
-				teamID = source.TeamBackup.ID
-			}
-			var registeredTeams []int64
-			for _, team := range source.TeamBackups {
-				registeredTeams = append(registeredTeams, team.ID)
-			}
-			for _, id := range selection.TeamIDs {
-				if !slices.Contains(registeredTeams, id) {
-					c.JSON(http.StatusBadRequest, gin.H{"code": "invalid_backup_scope"})
-					return
-				}
-			}
-			if (selection.LiteSite && source.LiteSiteSnapshotUID == "") ||
-				(selection.TeamID != 0 && selection.TeamID != teamID) || (selection.AIGateway && !source.AIGatewayBackup) ||
-				(selection.SkillHub && !source.SkillHubBackup) || (selection.Resources && !source.ResourcesBackup) {
-				c.JSON(http.StatusBadRequest, gin.H{"code": "invalid_backup_scope"})
-				return
-			}
-			if selection.Mode == "all" {
-				selection.TeamID = teamID
-				selection.TeamIDs = registeredTeams
-				selection.AIGateway = source.AIGatewayBackup
-				selection.SkillHub = source.SkillHubBackup
-				selection.Resources = source.ResourcesBackup
-			}
-			selection.openClawConfig = selection.SkillHub && source.OpenClawConfigBackup
-			selection.siteSettings = selection.Resources && source.SiteSettingsBackup
-		}
-		if missing := s.backupReadiness(c.Request.Context()); len(missing) != 0 {
-			c.JSON(http.StatusServiceUnavailable, Readiness{Missing: missing})
-			return
-		}
-		task := Task{selection: selection}
-		if selection != nil {
-			task.BackupMode = selection.Mode
-		}
-		s.start(c, task, s.backup)
-	})
+	admin.POST("/backups/preview", s.handleBackupRequest(true))
+	admin.POST("/backups", s.handleBackupRequest(false))
 	admin.POST("/backups/:id/preflight", s.handleRestorePreflight)
 	admin.POST("/backups/:id/activate-runtime", s.handleActivateRuntime)
 	admin.POST("/backups/:id/restore", func(c *gin.Context) {
@@ -134,6 +86,17 @@ func (s *Service) Register(api *gin.RouterGroup, users repository.UserRepository
 }
 
 func (s *Service) start(c *gin.Context, task Task, run func(context.Context, *Task) error) {
+	task.placement = s.placementID()
+	task.Started = time.Now().UnixMilli()
+	task.Kind = "backup"
+	if task.BackupID != "" {
+		task.Kind = "restore"
+	} else if task.Operation != "" {
+		task.Kind = task.Operation
+	}
+	if user := middleware.GetCurrentUser(c); user != nil {
+		task.Actor = user.ID
+	}
 	s.mu.Lock()
 	if s.checking || (s.task != nil && s.task.Status == "running") {
 		s.mu.Unlock()
@@ -143,6 +106,14 @@ func (s *Service) start(c *gin.Context, task Task, run func(context.Context, *Ta
 	task.ID, task.Status, task.Stage = newID(), "running", "prepare"
 	s.publishLocked(task)
 	s.mu.Unlock()
+	if err := s.record(task); err != nil {
+		task.Status, task.Error, task.Finished, task.HistoryError = "failed", "history_unavailable", time.Now().UnixMilli(), true
+		s.mu.Lock()
+		s.publishLocked(task)
+		s.mu.Unlock()
+		c.JSON(http.StatusServiceUnavailable, gin.H{"code": "history_unavailable"})
+		return
+	}
 	go func(task Task) {
 		deadline := 10 * time.Minute
 		if profile, err := s.environmentProfile(); err == nil && profile.Source.LiteSiteSnapshotUID != "" {
@@ -155,18 +126,21 @@ func (s *Service) start(c *gin.Context, task Task, run func(context.Context, *Ta
 		} else {
 			task.Status, task.Stage = "succeeded", "done"
 		}
+		task.Finished = time.Now().UnixMilli()
 		s.publish(task)
 	}(task)
 	c.JSON(http.StatusAccepted, task)
 }
 
 func (s *Service) publish(task Task) {
+	task.HistoryError = s.record(task) != nil
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.publishLocked(task)
 }
 
 func (s *Service) publishLocked(task Task) {
+	task.retryRequest = nil
 	task.Counts = maps.Clone(task.Counts)
 	s.task = &task
 }
@@ -242,31 +216,7 @@ func (s *Service) backup(ctx context.Context, task *Task) error {
 	defer func() { clearTeamArchives(teams) }()
 	var files []byte
 	defer func() { clear(files) }()
-	if task.BackupMode == "team" {
-		snapshot, teams, err = s.captureTeams(ctx, source, database, uuid, nil, nil, catalogs)
-	} else if task.selection != nil && (task.selection.TeamID != 0 || len(task.selection.TeamIDs) != 0) {
-		if pro != nil || len(items) != 0 || task.selection.hasSingleContent() {
-			return domain.ErrTrialScope
-		}
-		ids := task.selection.TeamIDs
-		if task.selection.TeamID != 0 {
-			ids = []int64{task.selection.TeamID}
-		}
-		snapshot, teams, err = s.captureTeams(ctx, source, database, uuid, ids, selected, catalogs)
-	} else if catalogs != (domain.TrialCatalogContent{}) {
-		if pro != nil {
-			claims = append(claims, pro.instancePVC(pro.claim))
-		}
-		snapshot, err = domain.CaptureTrialCatalogs(ctx, source, limits, database, uuid, selected, claims, catalogs)
-	} else if len(claims) != 0 {
-		snapshot, err = domain.CaptureTrialWithProClaims(ctx, source, limits, database, uuid, selected, claims)
-	} else if pro != nil {
-		snapshot, err = domain.CaptureProTrial(ctx, source, limits, database, uuid, selected, pro.instancePVC(pro.claim))
-	} else if selected != nil {
-		snapshot, err = domain.CaptureSelectedTrial(ctx, source, limits, database, uuid, *selected)
-	} else {
-		snapshot, err = domain.CaptureTrial(ctx, source, limits, database, uuid)
-	}
+	snapshot, teams, err = s.captureBackupRecords(ctx, task, source, database, uuid, selected, catalogs, claims, pro, false)
 	if err != nil {
 		return err
 	}
@@ -283,7 +233,7 @@ func (s *Service) backup(ctx context.Context, task *Task) error {
 	if err != nil {
 		return err
 	}
-	m := manifest{SourceUUID: uuid, SHA256: digest, Counts: counts(snapshot), SkillHub: skillHub}
+	m := manifest{SourceImage: profile.Source.Image, SourceStorage: profile.Source.WorkspaceStorageClass, SourceUUID: uuid, SHA256: digest, Counts: counts(snapshot), SkillHub: skillHub}
 	if len(teams) != 0 {
 		if task.selection == nil || task.selection.TeamID != 0 {
 			m.Team = &teams[0].manifest
@@ -344,6 +294,7 @@ func (s *Service) backup(ctx context.Context, task *Task) error {
 	if err != nil {
 		return err
 	}
+	task.Counts = m.Counts
 	task.Stage = "encrypt"
 	s.publish(*task)
 	b := binding(task.ID)
@@ -394,6 +345,7 @@ func (s *Service) backup(ctx context.Context, task *Task) error {
 			_ = removeOwned(store.writer, receipt.Name)
 		}
 	}()
+	task.ArchiveBytes = receipt.Size
 	task.Stage = "readback"
 	s.publish(*task)
 	a := artifact{Receipt: receipt}
@@ -438,6 +390,9 @@ func (s *Service) backup(ctx context.Context, task *Task) error {
 
 func (s *Service) restore(ctx context.Context, task *Task) error {
 	if profile, err := s.environmentProfile(); err == nil {
+		if s.runtimeAdmitted(profile) {
+			return domain.ErrTrialResetActive
+		}
 		if err := s.checkTrialTargetReset(profile); err != nil {
 			return err
 		}
@@ -455,6 +410,7 @@ func (s *Service) restore(ctx context.Context, task *Task) error {
 	if task.expectedCiphertextSHA256 != "" && bundle.ciphertextSHA256 != task.expectedCiphertextSHA256 {
 		return errArtifactChanged
 	}
+	task.CiphertextSHA256 = bundle.ciphertextSHA256
 	source, m := bundle.snapshot, bundle.manifest
 	if s.value("RESTORE_UUID") == m.SourceUUID {
 		return domain.ErrIsolation
@@ -549,7 +505,7 @@ func (s *Service) restore(ctx context.Context, task *Task) error {
 	if m.Lite != nil {
 		task.BackupMode, task.Stage = "lite_site", "restore_workspace_files"
 		s.publish(*task)
-		return s.restoreLiteWorkspaces(ctx, task.BackupID, database, bundle, nil)
+		return s.restoreLiteWorkspaces(ctx, task, task.BackupID, database, bundle, nil)
 	}
 	if sessions != nil {
 		task.Stage = "restore_hermes_history"
@@ -588,4 +544,34 @@ func (s *Service) restore(ctx context.Context, task *Task) error {
 		task.InstanceContents = m.contentReceipts()
 	}
 	return nil
+}
+
+func (s *Service) captureBackupRecords(ctx context.Context, task *Task, source *sql.DB, database, uuid string, selected *domain.TrialScope, catalogs domain.TrialCatalogContent, claims []domain.TrialInstancePVC, pro *registeredProWorkspace, preview bool) (snapshot domain.Snapshot, teams []teamArchive, err error) {
+	if task.BackupMode == "team" {
+		snapshot, teams, err = s.captureTeams(ctx, source, database, uuid, nil, nil, catalogs, preview)
+	} else if task.selection != nil && (task.selection.TeamID != 0 || len(task.selection.TeamIDs) != 0) {
+		if pro != nil || len(task.selection.Contents) != 0 || task.selection.hasSingleContent() {
+			return snapshot, nil, domain.ErrTrialScope
+		}
+		ids := task.selection.TeamIDs
+		if task.selection.TeamID != 0 {
+			ids = []int64{task.selection.TeamID}
+		}
+		snapshot, teams, err = s.captureTeams(ctx, source, database, uuid, ids, selected, catalogs, preview)
+	} else if catalogs != (domain.TrialCatalogContent{}) {
+		if pro != nil {
+			claims = append(claims, pro.instancePVC(pro.claim))
+		}
+		snapshot, err = domain.CaptureTrialCatalogs(ctx, source, limits, database, uuid, selected, claims, catalogs)
+	} else if len(claims) != 0 {
+		snapshot, err = domain.CaptureTrialWithProClaims(ctx, source, limits, database, uuid, selected, claims)
+	} else if pro != nil {
+		snapshot, err = domain.CaptureProTrial(ctx, source, limits, database, uuid, selected, pro.instancePVC(pro.claim))
+	} else if selected != nil {
+		snapshot, err = domain.CaptureSelectedTrial(ctx, source, limits, database, uuid, *selected)
+	} else {
+		snapshot, err = domain.CaptureTrial(ctx, source, limits, database, uuid)
+	}
+
+	return snapshot, teams, err
 }

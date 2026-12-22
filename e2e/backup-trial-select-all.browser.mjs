@@ -82,6 +82,16 @@ try {
               ...(liteSite && { lite_site_snapshot_uid: 'fixture' }),
             }, target: {},
           } } } });
+        case 'preview':
+          assert.equal(request.method(), 'POST');
+          assert.equal(request.postDataJSON().mode, 'all');
+          return route.fulfill({ json: { lite_site: true, counts, excluded_pro: 3, excluded_pro_ids: [47, 48, 49], totals: { users: 1103, instances: 4205, teams: 2 } } });
+        case 'history':
+        case 'verify': {
+          const entry = { id: 'a'.repeat(32), kind: 'backup', started_ms: 1700000000000, actor_id: 10,
+            finished_ms: 1700000000100, ciphertext_sha256: 'b'.repeat(64), archive: 'present', status: 'succeeded', stage: 'done', counts, readback_verified: true };
+          return route.fulfill({ json: request.method() === 'POST' ? { ...entry, archive: 'changed' } : { items: [entry], more: false } });
+        }
         case 'task':
           return route.fulfill({ json: { task: fixtureTask } });
         case 'backup-options':
@@ -132,7 +142,40 @@ try {
   await expect(wholeChoice).toBeChecked();
   await expect(wholeChoice).toBeFocused();
   await expect(wholeScope.getByText('Includes Skill Hub', { exact: true })).toBeVisible();
+  await wholeScope.getByRole('button', { name: 'Preview scope' }).click();
+  await expect(wholeScope.getByText('4202 / 4205', { exact: true })).toBeVisible();
+  await expect(wholeScope.getByText(/Pro instances excluded.*#47, #48, #49/)).toBeVisible();
+  for (const width of [1440, 1280, 768, 390, 320]) {
+    await whole.page.setViewportSize({ width, height: 900 });
+    assert.ok(await whole.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'scope preview overflow at ' + width);
+    if (width === 390 && process.env.CM_TRIAL_SCREENSHOTS) await whole.page.screenshot({ path: path.join(process.env.CM_TRIAL_SCREENSHOTS, 'preview-390.png'), fullPage: true });
+  }
+  await whole.page.setViewportSize({ width: 1440, height: 900 });
   assert.deepEqual(whole.submissions, []);
+  await whole.page.getByText('Backup and restore history', { exact: true }).click();
+  await whole.page.getByText(/Files present/).click();
+  const remove = whole.page.getByRole('button', { name: 'Delete archive' });
+  await remove.click();
+  await expect(whole.page.getByRole('dialog')).toBeVisible();
+  await whole.page.keyboard.press('Escape');
+  await expect(remove).toBeFocused();
+  await whole.page.getByRole('button', { name: 'Edit name and notes' }).click();
+  await whole.page.getByLabel('Notes', { exact: true }).fill('review');
+  await whole.page.locator('form:has(textarea)').getByRole('button', { name: 'Cancel', exact: true }).click();
+  await whole.page.getByRole('button', { name: 'Verify archive' }).click();
+  await expect(whole.page.getByText('Archive mismatch', { exact: false })).toBeVisible();
+  await expect(whole.page.getByRole('button', { name: 'Download again' })).toBeDisabled();
+  if (process.env.CM_TRIAL_SCREENSHOTS) await whole.page.screenshot({ path: path.join(process.env.CM_TRIAL_SCREENSHOTS, 'scope-and-history.png'), fullPage: true });
+  await whole.page.getByText('Backup and restore history', { exact: true }).click();
+  await whole.page.route('**/api/v1/admin/system-backup/trial/backups/preview', route =>
+    route.fulfill({ json: { blocker: 'unregistered_team', missing_teams: [112] } }), { times: 1 });
+  await wholeScope.getByRole('button', { name: 'Preview scope' }).click();
+  await expect(wholeScope.getByRole('alert')).toContainText('#112');
+  await expect(wholeScope.getByRole('button', { name: 'Create backup' })).toBeDisabled();
+  await wholeScope.getByRole('button', { name: 'Preview scope' }).click();
+  await expect(wholeScope.getByRole('button', { name: 'Create backup' })).toBeEnabled();
+  assert.deepEqual(whole.submissions, []);
+  await wholeChoice.focus();
   await whole.page.keyboard.press('Escape');
   await expect(wholeScope).toHaveCount(0);
   const createBackup = whole.page.getByRole('button', { name: 'Create backup', exact: true });
@@ -630,6 +673,7 @@ try {
       if (endpoint === 'preflight') {
         if (failInspection) return route.fulfill({ status: 503, json: {} });
         return route.fulfill({ json: {
+          comparison: { format: 'v1', target_rows: { users: 2 }, source_image: 'a'.repeat(64), target_image: 'b'.repeat(64) },
           backup_id: preflightID, readback_verified: true, ciphertext_sha256: 'b'.repeat(64),
           instance_starts: [
             { instance_id: 7402, name: instanceName, runtime: 'hermes', mode: 'pro', checks: [{ code: 'pro_lite_image', status: 'attention' }] },
@@ -646,6 +690,7 @@ try {
     await expect(results).toHaveCount(0);
     await input.fill(preflightID);
     await check.click();
+    await expect(page.getByRole('region', { name: zh ? '恢复差异' : 'Restore comparison' })).toBeVisible();
     await expect(results.getByText(zh ? '需处理' : 'Action needed', { exact: true })).toBeVisible();
     if (width >= 768) await expect(results.getByText(zh ? 'Pro 镜像指向 Lite' : 'Pro uses a Lite image', { exact: true })).toBeVisible();
     await expect(results.getByText(zh ? '待核对' : 'Needs verification', { exact: true })).toBeVisible();
@@ -745,6 +790,8 @@ try {
   await activationPage.goto(origin + fixture);
   await activationPage.getByLabel('Backup ID').fill(backupID);
   const restoreButton = activationPage.getByRole('button', { name: 'Restore and enable isolated runtime', exact: true });
+  await expect(restoreButton).toBeDisabled();
+  await activationPage.getByRole('button', { name: 'Check this backup', exact: true }).click();
   await expect(restoreButton).toBeEnabled();
   await restoreButton.focus();
   await activationPage.keyboard.press('Enter');

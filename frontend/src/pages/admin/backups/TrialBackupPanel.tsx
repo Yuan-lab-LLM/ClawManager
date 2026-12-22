@@ -1,3 +1,5 @@
+import TrialComparison, { type Comparison } from './TrialComparison';
+import TrialHistory, { type Entry } from './TrialHistory';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isAxiosError } from 'axios';
 import { Badge, Button, MessageBar, MessageBarBody, MessageBarTitle } from '@fluentui/react-components';
@@ -16,6 +18,12 @@ import {
 const route = '/admin/system-backup/trial';
 type RuntimeActivation = { backupID: string; namespace: string; proof: string };
 type Task = {
+  archive_deleted?: boolean;
+  started_ms?: number;
+  finished_ms?: number;
+  history_error?: boolean;
+  archive_bytes?: number;
+  progress?: { total: number; completed: number; entries?: number; bytes?: number; instance_id?: string };
   operation?: 'reset_restore';
   id: string;
   backup_id?: string;
@@ -40,6 +48,7 @@ type InstanceContentReceipt = Pick<Task, 'hermes_history' | 'native_history' | '
   workspace_directory?: { relative_dir: string };
 };
 type RestorePreflight = Pick<Task, 'readback_verified' | 'ciphertext_sha256' | 'counts' | 'hermes_history' | 'native_history' | 'workspace_files' | 'instance_contents' | 'team_backup' | 'team_backups'> & {
+  comparison?: Comparison;
   workspace_directory?: { user_id: number; instance_id: number; relative_dir: string };
   backup_id: string;
   missing?: string;
@@ -135,11 +144,11 @@ export default function TrialBackupPanel() {
   const sameRestoredArtifact = restored && task.backup_id === backupID &&
     (!handoff || handoff.ciphertext_sha256 === task.ciphertext_sha256) &&
     (!matchingPreflight?.ciphertext_sha256 || matchingPreflight.ciphertext_sha256 === task.ciphertext_sha256);
-  const canRestore = canCheck && !sameRestoredArtifact &&
-    (!matchingPreflight || (matchingPreflight.readback_verified && !matchingPreflight.missing && !handoffDigestDiffers));
-  const resetAvailable = profile?.side === 'target' && !!profile.source.lite_site_snapshot_uid &&
+  const canRestore = canCheck && !ready?.runtime_admitted && !sameRestoredArtifact &&
+    !!matchingPreflight?.readback_verified && !!matchingPreflight.ciphertext_sha256 && !matchingPreflight.missing && !handoffDigestDiffers;
+  const resetAvailable = !ready?.runtime_admitted && profile?.side === 'target' && !!profile.source.lite_site_snapshot_uid &&
     !!profile.target.runtime_activation && ready?.environment?.state === 'prepared';
-  const exportHandoff = profile?.side === 'source' && task?.status === 'succeeded' && task.readback_verified && task.id === task.backup_id
+  const exportHandoff = !task?.archive_deleted && profile?.side === 'source' && task?.status === 'succeeded' && task.readback_verified && task.id === task.backup_id
     ? createTrialHandoff(profile, task.backup_id, task.ciphertext_sha256) : undefined;
   const canActivate = !!profile?.target.runtime_activation && sameRestoredArtifact && !resetPending && !handoffPlacementDiffers &&
     !matchingPreflight?.missing;
@@ -315,6 +324,23 @@ export default function TrialBackupPanel() {
     }
   }
 
+  async function retryRestore(entry: Entry) {
+    if (!profile || profile.side !== 'target' || !entry.backup_id || !entry.ciphertext_sha256 || resetPending) throw Error();
+    const pinned = createTrialHandoff(profile, entry.backup_id, entry.ciphertext_sha256);
+    if (!pinned) throw Error();
+    clearHandoff();
+    setBackupID(entry.backup_id);
+    setHandoff(pinned);
+    setCheckingBackup(true);
+    try {
+      const { data } = await api.post<RestorePreflight>(route + '/backups/' + entry.backup_id + '/preflight');
+      setPreflight(data);
+      requestAnimationFrame(() => document.getElementById('trial-check-backup')?.focus());
+    } finally {
+      setCheckingBackup(false);
+    }
+  }
+
   async function checkBackup() {
     if (!canCheck) return;
     setCheckingBackup(true);
@@ -348,9 +374,8 @@ export default function TrialBackupPanel() {
       if (restore) {
         setImportState(undefined);
         setActivationError(undefined);
-        const inspection = matchingPreflight ?? (await api.post<RestorePreflight>(`${route}/backups/${backupID}/preflight`)).data;
-        setPreflight(inspection);
-        if (inspection.backup_id !== backupID || !inspection.readback_verified || inspection.missing || !inspection.ciphertext_sha256 ||
+        const inspection = matchingPreflight;
+        if (!inspection || inspection.backup_id !== backupID || !inspection.readback_verified || inspection.missing || !inspection.ciphertext_sha256 ||
             (handoff && inspection.ciphertext_sha256 !== handoff.ciphertext_sha256)) return;
         digest = inspection.ciphertext_sha256;
       }
@@ -404,28 +429,30 @@ export default function TrialBackupPanel() {
     }
   }
 
-  async function downloadDelivery() {
-    if (!exportHandoff || actionPending) return;
+  async function downloadDelivery(previous?: Entry) {
+    const delivery = previous && profile?.side === 'source' && previous.backup_id
+      ? createTrialHandoff(profile, previous.backup_id, previous.ciphertext_sha256) : exportHandoff;
+    if (!delivery || actionPending) return;
     setTransferring('download');
     setError(false);
     try {
-      if (task?.backup_mode === 'lite_site') {
-        const endpoint = `${route}/backups/${exportHandoff.backup_id}`;
-        await api.post(endpoint + '/transfer-ticket', { ciphertext_sha256: exportHandoff.ciphertext_sha256 });
+      if ((previous ?? task)?.backup_mode === 'lite_site') {
+        const endpoint = `${route}/backups/${delivery.backup_id}`;
+        await api.post(endpoint + '/transfer-ticket', { ciphertext_sha256: delivery.ciphertext_sha256 });
         const link = document.createElement('a');
         link.href = api.getUri({ url: endpoint + '/delivery' });
-        link.download = `backup-trial-${exportHandoff.backup_id}.tar`;
+        link.download = `backup-trial-${delivery.backup_id}.tar`;
         document.body.appendChild(link);
         link.click();
         link.remove();
         return;
       }
-      const { data } = await api.get<Blob>(`${route}/backups/${exportHandoff.backup_id}/transfer`, {
+      const { data } = await api.get<Blob>(`${route}/backups/${delivery.backup_id}/transfer`, {
         responseType: 'blob',
-        params: { expected_ciphertext_sha256: exportHandoff.ciphertext_sha256 },
+        params: { expected_ciphertext_sha256: delivery.ciphertext_sha256 },
         timeout: 240_000,
       });
-      downloadTrialBlob(`backup-trial-${exportHandoff.backup_id}.tar`, data);
+      downloadTrialBlob(`backup-trial-${delivery.backup_id}.tar`, data);
     } catch {
       setError(true);
     } finally {
@@ -465,6 +492,7 @@ export default function TrialBackupPanel() {
     restore: '写入隔离库', verify: '恢复对账', done: '已完成',
     reset_restore: '清空隔离恢复数据',
     reset_pending: '上一次清空未完成。请继续清空，再恢复备份或启用入口。',
+    target_runtime_admitted: '目标已有启用过的业务数据，已禁止覆盖。仍可导入和检查备份。',
     reset_runtime_active: '隔离运行已启用或实例仍在运行。请联系管理员将目标切回恢复管理状态。',
     target_not_empty: '隔离库中已有恢复数据。恢复另一份备份前，请先清空隔离恢复数据。',
     restore_target_conflict: '备份内容与隔离库中已有的恢复数据不一致。恢复此备份前，请先清空隔离恢复数据。',
@@ -477,7 +505,7 @@ export default function TrialBackupPanel() {
     lite_site_team_members: '请把成员实例所属团队一并选入备份。',
     restore_workspace_instance: '目标工作区缺少实例根目录，请联系平台准备',
     backup_scope_changed: '选定范围或准备内容已变化，请重新读取后选择。',
-    running: '运行中', succeeded: '成功', failed: '失败',
+    history_unavailable: '任务记录写入失败', running: '运行中', succeeded: '成功', failed: '失败',
     source_credential: '源库凭据', source_isolation: '源库身份或只读授权',
     source_schema: '源库表结构', encryption_key: '备份加密密钥', storage_mounts: '专用存储挂载',
     storage_write_readback: '存储写入或独立读回', restore_isolation: '目标隔离与 MySQL 身份',
@@ -504,6 +532,7 @@ export default function TrialBackupPanel() {
     reset_restore: 'Clear isolated restore data', done: 'Completed',
     running: 'Running', succeeded: 'Succeeded', failed: 'Failed',
     reset_pending: 'The previous reset is incomplete. Finish clearing the data before restoring a backup or enabling the entry point.',
+    target_runtime_admitted: 'A previously activated site is protected against overwrite. Import and inspection are still available.',
     reset_runtime_active: 'Isolated runtime is enabled or instances are still running. Ask an administrator to return the target to restore mode.',
     target_not_empty: 'The target already contains restored data. Clear isolated restore data before restoring another backup.',
     restore_target_conflict: 'This backup differs from the data already restored on the target. Clear isolated restore data before restoring it.',
@@ -584,7 +613,7 @@ export default function TrialBackupPanel() {
         {zh ? '创建备份' : 'Create backup'}
       </Button>
     </div>}
-    {scopeOpen && <TrialBackupScope key={profile?.source.lite_site_snapshot_uid ?? 'standard'} disabled={!canStartBackup}
+    {scopeOpen && <TrialBackupScope reason={label} key={profile?.source.lite_site_snapshot_uid ?? 'standard'} disabled={!canStartBackup}
       teamID={registeredTeamID} teamIDs={registeredTeamIDs} liteSiteRegistered={!!profile?.source.lite_site_snapshot_uid}
       gatewayRegistered={profile?.side === 'source' && profile.source.ai_gateway_backup === true}
       skillHubRegistered={profile?.side === 'source' && profile.source.skill_hub_backup === true}
@@ -646,7 +675,7 @@ export default function TrialBackupPanel() {
           }}
             className="app-input w-72 max-w-full font-mono max-md:min-h-11" />
         </label>
-        <button type="button" className={button} disabled={!canCheck} onClick={() => void checkBackup()}>
+        <button id="trial-check-backup" type="button" className={button} disabled={!canCheck} onClick={() => void checkBackup()}>
           {checkingBackup ? (zh ? '正在检查备份…' : 'Checking backup…') : (zh ? '检查此备份' : 'Check this backup')}
         </button>
         {!sameRestoredArtifact && <button type="button" className="app-button-primary max-md:min-h-11" disabled={!canRestore}
@@ -662,6 +691,8 @@ export default function TrialBackupPanel() {
           {zh ? '清除备份选择' : 'Clear backup selection'}
         </button>}
       </div>
+      {ready.runtime_admitted && matchingPreflight?.missing !== 'target_runtime_admitted' &&
+        <MessageBar intent="warning"><MessageBarBody>{label('target_runtime_admitted')}</MessageBarBody></MessageBar>}
       {resetPending && !resetting && <MessageBar intent="warning"><MessageBarBody>{label('reset_pending')}</MessageBarBody></MessageBar>}
     </section>}
     <ConfirmDialog open={confirmReset} destructive title={label('reset_restore')}
@@ -683,6 +714,7 @@ export default function TrialBackupPanel() {
       {matchingPreflight.counts && <p>{zh
         ? `${matchingPreflight.counts.users ?? 0} 个用户 · ${matchingPreflight.counts.instances ?? 0} 个实例`
         : `${matchingPreflight.counts.users ?? 0} users · ${matchingPreflight.counts.instances ?? 0} instances`}</p>}
+      {matchingPreflight.comparison && <TrialComparison value={matchingPreflight.comparison} counts={matchingPreflight.counts ?? {}} zh={zh} />}
       {matchingPreflight.team_backup && <TeamBackupSummary team={matchingPreflight.team_backup} counts={matchingPreflight.counts} zh={zh} />}
       {matchingPreflight.team_backups?.map((team) => <TeamBackupSummary key={team.team_id} team={team} zh={zh} />)}
       <InstanceContentReceipts items={matchingPreflight.instance_contents} zh={zh} />
@@ -710,6 +742,16 @@ export default function TrialBackupPanel() {
         <Badge appearance="tint" color={running ? 'brand' : task.status === 'failed' ? 'danger' : 'success'}>{label(task.status)}</Badge>
         {!task.operation && task.status !== 'succeeded' && <span>{label(task.stage)}</span>}
       </div>
+      {task.history_error && <p role="alert">{zh ? '任务记录写入失败，请保留任务编号。' : 'History write failed. Save the task ID.'}</p>}
+      {task.started_ms && <p className="tabular-nums">{new Date(task.started_ms).toLocaleString(locale)}
+        {task.finished_ms && ' · ' + ((task.finished_ms - task.started_ms) / 1000).toFixed(1) + ' s'}
+        {!!task.archive_bytes && ' · ' + task.archive_bytes.toLocaleString(locale) + ' B'}</p>}
+      {!!task.progress?.total && <p role="status" className="tabular-nums">
+        {zh ? '已处理工作区' : 'Workspaces processed'} {task.progress.completed} / {task.progress.total}
+        {!!task.progress.entries && ' · ' + task.progress.entries.toLocaleString(locale) + (zh ? ' 项' : ' entries')}
+        {!!task.progress.bytes && ' · ' + task.progress.bytes.toLocaleString(locale) + ' B'}
+        {task.progress.instance_id && ' · #' + task.progress.instance_id}
+      </p>}
       {task.status === 'failed' && <MessageBar intent="error" layout="multiline" role="alert" className="max-w-4xl">
         <MessageBarBody>
           <MessageBarTitle>{zh ? '任务失败' : 'Task failed'}</MessageBarTitle>
@@ -791,5 +833,10 @@ export default function TrialBackupPanel() {
         </dl>
       </details>
     </div>}
+    {profile && <TrialHistory key={profile.side} revision={[task?.id, task?.stage, task?.status, revision].join('/')}
+      disabled={actionPending} label={label} retryRestore={retryRestore} onChange={deleted => {
+        if (deleted) setTask(previous => previous?.id === deleted ? { ...previous, archive_deleted: true } : previous);
+        refreshReadiness();
+      }} download={entry => void downloadDelivery(entry)} />}
   </section>;
 }

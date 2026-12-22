@@ -157,7 +157,7 @@ func clearTeamArchives(archives []teamArchive) {
 	}
 }
 
-func (s *Service) captureTeams(ctx context.Context, source *sql.DB, database, uuid string, ids []int64, selected *domain.TrialScope, content domain.TrialCatalogContent) (domain.Snapshot, []teamArchive, error) {
+func (s *Service) captureTeams(ctx context.Context, source *sql.DB, database, uuid string, ids []int64, selected *domain.TrialScope, content domain.TrialCatalogContent, preview bool) (domain.Snapshot, []teamArchive, error) {
 	profile, err := s.environmentProfile()
 	if err != nil || profile.Side != "source" || !profile.validTeamBackup() {
 		return domain.Snapshot{}, nil, errTeamConfiguration
@@ -180,6 +180,9 @@ func (s *Service) captureTeams(ctx context.Context, source *sql.DB, database, uu
 	snapshot, proofs, err := domain.CaptureTrialTeams(ctx, source, limits, database, uuid, scopes, combined, selected, content)
 	if err != nil {
 		return domain.Snapshot{}, nil, err
+	}
+	if preview {
+		return snapshot, nil, nil
 	}
 	archives, err := s.captureTeamArchives(ctx, profile.Source, registrations, proofs, combined)
 	if err != nil {

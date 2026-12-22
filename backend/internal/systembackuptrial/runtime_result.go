@@ -20,6 +20,7 @@ type runtimeRestoreInstance struct {
 	Name             string                  `json:"name"`
 	Runtime          string                  `json:"runtime"`
 	Mode             string                  `json:"mode"`
+	SiteWorkspace    bool                    `json:"site_workspace,omitempty"`
 	WorkspacePath    string                  `json:"workspace_path,omitempty"`
 	WorkspaceEntries int64                   `json:"workspace_entries,omitempty"`
 	Sessions         []runtimeRestoreSession `json:"sessions,omitempty"`
@@ -43,6 +44,7 @@ type runtimeRestoreTeam struct {
 // The result is reconstructed from the admitted artifact, including on restart.
 // It contains navigation metadata only, with no transcripts or access tokens.
 func (s *Service) RegisterRuntimeResult(api *gin.RouterGroup, users repository.UserRepository, backupID string) {
+	s.registerAcceptance(api, users, backupID)
 	api.GET("/trial-runtime/result", middleware.Auth(), middleware.SetUserInfo(users), func(c *gin.Context) {
 		user := middleware.GetCurrentUser(c)
 		if user == nil || !user.IsActive {
@@ -78,6 +80,14 @@ func (s *Service) RegisterRuntimeResult(api *gin.RouterGroup, users repository.U
 		if s.runtimeSkillHubPath != "" {
 			result["skill_hub"] = true
 		}
+		if s.db != nil {
+			checks, err := s.reviews(c.Request.Context(), backupID, user.ID, false)
+			if err != nil {
+				result["checks_unavailable"] = true
+			} else {
+				result["checks"] = checks
+			}
+		}
 		c.JSON(http.StatusOK, result)
 	})
 }
@@ -100,7 +110,7 @@ func (s *Service) describeRuntimeResult(bundle restoredArtifact, items instanceR
 			}
 			id, _ := strconv.Atoi(row["id"].String())
 			userID, _ := strconv.Atoi(row["user_id"].String())
-			instance := runtimeRestoreInstance{ID: id, UserID: userID, Name: row["name"].String(),
+			instance := runtimeRestoreInstance{SiteWorkspace: bundle.manifest.Lite != nil, ID: id, UserID: userID, Name: row["name"].String(),
 				Runtime: row["type"].String(), Mode: row["instance_mode"].String()}
 			if id <= 0 || userID <= 0 {
 				continue

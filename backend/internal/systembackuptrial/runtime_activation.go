@@ -49,6 +49,7 @@ func (p trialPlacement) validRuntimeActivation() bool {
 }
 
 type runtimeActivationRequest struct {
+	taskID           string
 	Proof            string `json:"proof"`
 	CiphertextSHA256 string `json:"ciphertext_sha256"`
 }
@@ -144,6 +145,7 @@ func (s *Service) handleActivateRuntime(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"code": "trial_activation_unavailable"})
 		return
 	}
+	request.taskID = task.ID
 	if err := s.activateRuntimeDeployment(ctx, profile, database.DBName, id, request, team); err != nil {
 		if errors.Is(err, errTrialActivationWorkspace) {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"code": "trial_activation_workspace_unavailable"})
@@ -290,6 +292,7 @@ func runtimeDeploymentPatch(profile trialEnvironment, deployment *apps.Deploymen
 		{Name: "SYSTEM_BACKUP_V2_EXECUTION_ENABLED", Value: "false"},
 		{Name: "SYSTEM_BACKUP_TRIAL_RUNTIME_BACKUP_ID", Value: backup},
 		{Name: "SYSTEM_BACKUP_TRIAL_RUNTIME_DSN_FILE", Value: runtimeDSNMount + "/dsn"},
+		{Name: "SYSTEM_BACKUP_TRIAL_RESTORE_TASK_ID", Value: request.taskID},
 		{Name: runtimeActivationHash, Value: activationHash(request.Proof)},
 		{Name: "SYSTEM_BACKUP_TRIAL_" + runtimeActivationDigest, Value: request.CiphertextSHA256},
 	}

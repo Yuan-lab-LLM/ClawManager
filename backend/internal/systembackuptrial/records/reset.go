@@ -66,7 +66,7 @@ func ResetTrialLite(ctx context.Context, writer *sql.DB, target DrillTarget, cle
 	tables := make([]Table, 0, len(catalog))
 	knownRows := map[string][32]byte{"instance_lifecycle_scheduler": {}}
 	for _, table := range catalog {
-		if trialColumns[table.Name] == "" && trialTeamColumns[table.Name] == "" && !isTrialCatalogTable(table.Name) {
+		if table.Name != "trial_restore_checks" && trialColumns[table.Name] == "" && trialTeamColumns[table.Name] == "" && !isTrialCatalogTable(table.Name) {
 			continue
 		}
 		if table.Engine != "InnoDB" {

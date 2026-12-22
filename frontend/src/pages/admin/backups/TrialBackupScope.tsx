@@ -3,6 +3,7 @@ import { Button, Checkbox, Input, Radio, RadioGroup } from '@fluentui/react-comp
 import { Checkmark16Regular } from '@fluentui/react-icons';
 import { useI18n } from '../../../contexts/I18nContext';
 import { interpolate, type Locale } from '../../../lib/i18n';
+import TrialScopePreview, { PreviewLabel, type Preview } from './TrialScopePreview';
 import api from '../../../services/api';
 import TrialSessionHistoryPicker, { trialSessionLimit, type TrialSessionInventory } from './TrialSessionHistoryPicker';
 import { trialHistoryLabel, type TrialHistoryRuntime, type TrialNativeSessionSource, type TrialSessionSource } from './trialHistoryRuntime';
@@ -164,7 +165,7 @@ function BackupChoices<T extends { id: number }>({ entries, selected, limit, dis
   </>;
 }
 
-export default function TrialBackupScope({ disabled, teamID, teamIDs, liteSiteRegistered, gatewayRegistered, skillHubRegistered, resourcesRegistered, onCancel, onCreate }: {
+export default function TrialBackupScope({ disabled, teamID, teamIDs, liteSiteRegistered, gatewayRegistered, skillHubRegistered, resourcesRegistered, reason, onCancel, onCreate }: {
   disabled: boolean;
   teamID?: number;
   teamIDs?: number[];
@@ -172,6 +173,7 @@ export default function TrialBackupScope({ disabled, teamID, teamIDs, liteSiteRe
   gatewayRegistered?: boolean;
   skillHubRegistered?: boolean;
   resourcesRegistered?: boolean;
+  reason: (code: string) => string;
   onCancel: () => void;
   onCreate: (selection: TrialBackupSelection) => void;
 }) {
@@ -301,7 +303,16 @@ export default function TrialBackupScope({ disabled, teamID, teamIDs, liteSiteRe
     })));
   }
 
-  async function create() {
+  const selectionKey = JSON.stringify([mode, includedTeamIDs, includeGateway, includeSkillHub, includeResources,
+    users.map(user => user.id), instances.map(item => item.id), includeHistory, historySessions,
+    includeWorkspace, workspaceDir, selectedContents]);
+  const [checked, setChecked] = useState<{ key: string; result: Preview }>();
+  const preview = checked?.key === selectionKey ? checked.result : undefined;
+  const [previewing, setPreviewing] = useState(false);
+  const request = useRef<AbortController | undefined>(undefined);
+  useEffect(() => () => request.current?.abort(), []);
+
+  async function create(checkOnly = false) {
     if (!ready) return;
     let chosenContents = selectedContents;
     let chosenSessions = historySessions;
@@ -322,7 +333,7 @@ export default function TrialBackupScope({ disabled, teamID, teamIDs, liteSiteRe
       }
     }
     chosenContents = chosenContents.filter((item) => item.session_ids?.length || item.relative_dir);
-    onCreate({
+    const selection: TrialBackupSelection = {
       mode,
       ...(includeTeam && (teamID === undefined ? { team_ids: includedTeamIDs } : { team_id: teamID })),
       ...(includeGateway && { ai_gateway: true }),
@@ -342,7 +353,21 @@ export default function TrialBackupScope({ disabled, teamID, teamIDs, liteSiteRe
       ...(workspaceSource && inScope(workspaceSource) && chosenWorkspace && { workspace_directory: {
         user_id: workspaceSource.user_id, instance_id: workspaceSource.instance_id, relative_dir: chosenWorkspace,
       } }),
-    });
+    };
+    if (!checkOnly) return onCreate(selection);
+    const controller = new AbortController();
+    request.current = controller;
+    setPreviewing(true);
+    setChecked(undefined);
+    try {
+      const { data } = await api.post<Preview>('/admin/system-backup/trial/backups/preview', selection,
+        { signal: controller.signal, timeout: 50_000 });
+      if (!controller.signal.aborted) setChecked({ key: selectionKey, result: data?.counts || data?.blocker ? data : { blocker: 'request' } });
+    } catch {
+      if (!controller.signal.aborted) setChecked({ key: selectionKey, result: { blocker: 'request' } });
+    } finally {
+      if (!controller.signal.aborted) setPreviewing(false);
+    }
   }
 
   function updateContent(option: InstanceContentOption, selection: Pick<InstanceContentSelection, 'session_ids' | 'relative_dir'>) {
@@ -371,7 +396,7 @@ export default function TrialBackupScope({ disabled, teamID, teamIDs, liteSiteRe
   ] : [];
   const scopeChoice = 'min-w-0 rounded-[var(--cm-radius-control)] border px-2 py-1.5 max-md:min-h-11';
 
-  return <fieldset id="trial-backup-scope" disabled={disabled} onKeyDown={(event) => {
+  return <fieldset id="trial-backup-scope" disabled={disabled || previewing} onKeyDown={(event) => {
     if (event.key === 'Escape' && !event.defaultPrevented && !disabled && !selectingContents) onCancel();
   }} className="m-0 min-w-0 max-w-4xl space-y-4 rounded-[var(--cm-radius-panel)] border border-[var(--cm-border-subtle)] p-4 text-sm text-[var(--cm-text)]">
     <legend className="px-1 text-base font-semibold text-[var(--cm-ink)]">{zh ? '备份内容' : 'Backup contents'}</legend>
@@ -549,11 +574,14 @@ export default function TrialBackupScope({ disabled, teamID, teamIDs, liteSiteRe
     </>}
     {mode === 'all' && contentError && <p role="alert">{zh ? '无法读取全部实例会话。请重试，或在自选范围中核对会话。'
       : 'Unable to read all instance sessions. Retry or review the sessions in the custom scope.'}</p>}
+    {preview && <TrialScopePreview preview={preview} reason={reason} />}
     <div className="flex flex-wrap justify-end gap-2 border-t border-[var(--cm-border-subtle)] pt-3">
       <Button type="button" appearance="secondary" className="max-md:!min-h-11" disabled={selectingContents} onClick={onCancel}>
         {zh ? '取消' : 'Cancel'}
       </Button>
-      <Button type="button" appearance="primary" className="max-md:!min-h-11" disabled={!ready} onClick={() => void create()}>
+      <Button type="button" className="max-md:!min-h-11" disabled={!ready || previewing}
+        onClick={() => void create(true)}><PreviewLabel pending={previewing} /></Button>
+      <Button type="button" appearance="primary" className="max-md:!min-h-11" disabled={!ready || previewing || !!preview?.blocker} onClick={() => void create()}>
         {zh ? '创建备份' : 'Create backup'}
       </Button>
     </div>

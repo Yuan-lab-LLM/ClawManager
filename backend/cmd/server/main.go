@@ -86,6 +86,9 @@ func main() {
 		log.Fatalf("Failed to initialize database: %v", err)
 	}
 	defer db.Close()
+	if pool, ok := database.Driver().(*sql.DB); ok {
+		trial.SetDatabase(pool)
+	}
 	if trialRuntimeBackupID != "" {
 		secret := systembackuptrial.ActivatedRuntimeJWTSecret(cfg.JWT.Secret, trialRuntimeBackupID,
 			os.Getenv("SYSTEM_BACKUP_TRIAL_RUNTIME_ACTIVATION_SHA256"))

@@ -1,68 +1,23 @@
-import { useState } from 'react';
-import { Badge, Button, Checkbox, MessageBar, MessageBarBody, Spinner } from '@fluentui/react-components';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ChevronLeft, ChevronRight } from 'lucide-react';
+import ExpandableSearch from '../../components/ExpandableSearch';
+import { Badge, Button } from '@fluentui/react-components';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { isAxiosError } from 'axios';
-import { Link } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
+import { downloadRestoreReport, restoredStatusLabel } from './restoreReport';
 import UserLayout from '../../components/UserLayout';
 import { useI18n } from '../../contexts/I18nContext';
 import { getIEIRuntimePresentation, ownerRuntimeLogos } from '../../lib/ieiRuntimeCatalog';
 import { useAuthStore } from '../../stores/authStore';
 import { instanceService } from '../../services/instanceService';
-import { canOpenRestoredSessionDirectly, getTrialRuntimeResult, restoredInstanceURL, type TrialRestoredInstance, type TrialRestoredSession } from '../../services/trialRuntimeResult';
+import { getTrialRuntimeResult, type TrialRestoredInstance } from '../../services/trialRuntimeResult';
 
-const textLink = 'inline-flex min-w-0 max-w-full items-center text-[var(--cm-primary)] underline underline-offset-2 max-md:min-h-11';
-const pageSize = 8;
 const pendingStates = new Set(['creating', 'starting', 'restarting', 'stopping', 'deleting', 'resetting', 'upgrading', 'recovering', 'migrating']);
 
-type CheckedContent = 'history' | 'workspace';
-
-function readVerification(key: string): CheckedContent[] {
-  try {
-    const value: unknown = JSON.parse(sessionStorage.getItem(key) || '[]');
-    return Array.isArray(value) ? value.filter((entry): entry is CheckedContent => entry === 'history' || entry === 'workspace') : [];
-  } catch {
-    return [];
-  }
-}
-
-function RestoredSessions({ instance, zh }: { instance: TrialRestoredInstance; zh: boolean }) {
-  const sessions = instance.sessions ?? [];
-  const groups = new Map<string, TrialRestoredSession[]>();
-  for (const session of sessions) {
-    const agent = instance.runtime === 'openclaw' ? session.agent ?? '' : '';
-    const group = groups.get(agent);
-    if (group) group.push(session);
-    else groups.set(agent, [session]);
-  }
-  return <details className="text-sm">
-    <summary className="cursor-pointer rounded-sm py-1 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--cm-focus)] max-md:py-3">
-      {zh ? sessions.length + ' 场恢复会话' : sessions.length + (sessions.length === 1 ? ' restored session' : ' restored sessions')}
-    </summary>
-    <div className="space-y-3 pt-1">
-      {[...groups].map(([agent, group]) => <div key={agent}>
-        {instance.runtime === 'openclaw' && <p className="break-words font-semibold">{agent ? 'Agent ' + agent : (zh ? '未标注 Agent 的会话' : 'Sessions without an agent label')}</p>}
-        <ul className="mt-1 space-y-1 pl-4">
-          {group.map((session) => {
-            const name = session.title || session.id;
-            const direct = canOpenRestoredSessionDirectly(instance, session);
-            return <li key={session.id} className="min-w-0 break-words">
-              <Link className={textLink} to={restoredInstanceURL(instance.instance_id, { session: session.id })}>{name}</Link>
-              {session.parent_id && <span className="ml-2 text-[var(--cm-muted)]">{zh ? '子会话' : 'Child session'}</span>}
-              {!direct && <span className="ml-2 text-[var(--cm-muted)]">{zh ? '在工作台查看' : 'View in workbench'}</span>}
-              {session.project_path && <div className="break-all text-[var(--cm-muted)]"><code>{session.project_path}</code></div>}
-            </li>;
-          })}
-        </ul>
-      </div>)}
-    </div>
-  </details>;
-}
-
 function RestoreInstanceCard({ instance, scope, userID, zh }: { instance: TrialRestoredInstance; scope: string; userID: number; zh: boolean }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const id = instance.instance_id;
-  const key = ['clawmanager:trial-verification', scope, userID, id].join(':');
-  const [verified, setVerified] = useState(() => readVerification(key));
   const status = useQuery({
     queryKey: ['trial-runtime-instance-status', scope, userID, id],
     queryFn: ({ signal }) => instanceService.getInstanceStatus(id, signal),
@@ -73,34 +28,19 @@ function RestoreInstanceCard({ instance, scope, userID, zh }: { instance: TrialR
     },
   });
   const current = status.data?.status;
-  const start = useMutation({
-    mutationFn: async () => {
-      await instanceService.startInstance(id);
-      return { previous: current, submittedAt: Date.now() };
-    },
-    onSettled: () => { void status.refetch(); },
-  });
-  const awaitingStartStatus = !!start.data && current === start.data.previous && status.dataUpdatedAt < start.data.submittedAt + 15_000;
-  const starting = start.isPending || awaitingStartStatus || status.data?.availability === 'starting';
+  const starting = status.data?.availability === 'starting';
   const pending = starting || pendingStates.has(current ?? '');
   const ready = !status.isError && !pending && current === 'running' &&
     (status.data?.availability === 'available' || (status.data?.availability == null && status.data?.pod_status === 'Running'));
-  const canStart = !status.isError && !pending && (current === 'stopped' || current === 'error');
   const stateText = status.isError ? (zh ? '状态读取失败' : 'Status unavailable')
     : starting ? (zh ? '正在启动' : 'Starting')
       : ready ? (zh ? '实例已就绪' : 'Instance ready')
         : current === 'running' ? (zh ? '等待运行入口就绪' : 'Waiting for runtime access')
-          : current ? t('status.' + current) : t('common.loading');
-  const startError = isAxiosError<{ error?: string }>(start.error) ? start.error.response?.data?.error : undefined;
-
-  function toggleVerification(content: CheckedContent, checked: boolean) {
-    const next = checked ? [...new Set([...verified, content])] : verified.filter((entry) => entry !== content);
-    setVerified(next);
-    try { sessionStorage.setItem(key, JSON.stringify(next)); } catch { /* Verification remains available without browser storage. */ }
-  }
+          : current ? restoredStatusLabel(locale, current) : t('common.loading');
 
   const name = instance.name || instance.runtime;
   const runtime = getIEIRuntimePresentation(instance.runtime);
+  const type = runtime.name + ' · ' + (instance.mode === 'pro' ? 'Pro' : 'Lite');
   const logo = ownerRuntimeLogos[runtime.id];
   return <li className="app-panel flex min-w-0 flex-col gap-3 p-4">
     <div className="flex min-w-0 items-start gap-3">
@@ -110,50 +50,113 @@ function RestoreInstanceCard({ instance, scope, userID, zh }: { instance: TrialR
           <span className="truncate" title={name}>{name}</span>
           <span className="shrink-0 text-sm font-normal text-[var(--cm-muted)]">#{id}</span>
         </h3>
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-[var(--cm-muted)]">
-          <span>{runtime.name} · {instance.mode === 'pro' ? 'Pro' : 'Lite'}</span>
-          <span aria-live="polite"><Badge appearance="tint" color={ready ? 'success' : current === 'error' || status.isError ? 'danger' : 'informative'}>{stateText}</Badge></span>
+        <div className="flex items-center gap-x-2 text-sm text-[var(--cm-muted)]">
+          <span className="truncate" title={type}>{type}</span>
+          <span className="shrink-0" aria-live="polite"><Badge appearance="tint" color={ready ? 'success' : current === 'error' || status.isError ? 'danger' : 'informative'}>{stateText}</Badge></span>
         </div>
       </div>
     </div>
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-      {(canStart || starting || current === 'creating') && <Button appearance="secondary" disabled={!canStart} onClick={() => start.mutate()} className="max-md:!min-h-11">
-        {start.isPending && <Spinner size="tiny" className="mr-2" />}
-        {zh ? '启动实例' : 'Start instance'}
-      </Button>}
-      {status.isError && <Button appearance="secondary" onClick={() => void status.refetch()} className="max-md:!min-h-11">{zh ? '重试状态检查' : 'Retry status check'}</Button>}
-      <Link className={textLink} to={restoredInstanceURL(id)}>{zh ? '打开实例' : 'Open instance'}</Link>
-      {instance.workspace_path && <Link className={textLink} to={restoredInstanceURL(id, { workspace: true })}>
-        {zh ? '打开工作区（' + (instance.workspace_entries ?? 0) + ' 项）' : 'Open workspace (' + (instance.workspace_entries ?? 0) + ' entries)'}
-      </Link>}
-    </div>
-    {start.isError && <MessageBar intent="error"><MessageBarBody>{startError || (zh ? '无法启动实例。请查看实例详情。' : 'Could not start the instance. Check the instance details.')}</MessageBarBody></MessageBar>}
-    {!!instance.sessions?.length && <RestoredSessions instance={instance} zh={zh} />}
-    {(!!instance.sessions?.length || instance.workspace_path) && <div className="flex flex-wrap gap-x-3 border-t border-[var(--cm-border-subtle)] pt-1">
-      {!!instance.sessions?.length && <Checkbox className="max-md:!min-h-11" label={zh ? '历史会话已核对' : 'History verified'} checked={verified.includes('history')}
-        disabled={!ready && !verified.includes('history')} onChange={(_, data) => toggleVerification('history', data.checked === true)} />}
-      {instance.workspace_path && <Checkbox className="max-md:!min-h-11" label={zh ? '工作区已核对' : 'Workspace verified'} checked={verified.includes('workspace')}
-        disabled={!ready && !verified.includes('workspace')} onChange={(_, data) => toggleVerification('workspace', data.checked === true)} />}
-    </div>}
   </li>;
 }
 
+function useGridCapacity() {
+  const grid = useRef<HTMLUListElement>(null);
+  const [capacity, setCapacity] = useState(0);
+  useLayoutEffect(() => {
+    const element = grid.current;
+    if (!element) return;
+    function measure(list: HTMLUListElement) {
+      // auto-fill keeps the empty columns measurable even on the last page.
+      const style = getComputedStyle(list);
+      const columns = style.gridTemplateColumns.split(' ').length;
+      const gap = parseFloat(style.rowGap);
+      const rowHeight = parseFloat(style.gridAutoRows);
+      const rows = Math.max(1, Math.floor((list.clientHeight + gap) / (rowHeight + gap)));
+      setCapacity(columns * rows);
+    }
+    measure(element);
+    const observer = new ResizeObserver(() => measure(element));
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  return { grid, capacity };
+}
+
 function RestoreInstanceList({ instances, scope, userID, zh }: { instances: TrialRestoredInstance[]; scope: string; userID: number; zh: boolean }) {
-  const [page, setPage] = useState(0);
-  const pageCount = Math.ceil(instances.length / pageSize);
-  const activePage = Math.min(page, pageCount - 1);
-  return <>
-    <ul className="m-0 grid min-w-0 list-none items-start gap-3 p-0 lg:grid-cols-2 2xl:grid-cols-3">
-      {instances.slice(activePage * pageSize, (activePage + 1) * pageSize).map((instance) => (
+  const { locale } = useI18n();
+  const [params, setParams] = useSearchParams();
+  const { grid, capacity } = useGridCapacity();
+  const query = params.get('q') ?? '';
+  const [search, setSearch] = useState(query);
+  // Keep typing synchronous and avoid polling a different page for every keystroke.
+  useEffect(() => {
+    if (query === search) return;
+    const timer = window.setTimeout(() => {
+      const updated = new URLSearchParams(params);
+      updated.delete('page');
+      if (search) updated.set('q', search);
+      else updated.delete('q');
+      setParams(updated, { replace: true });
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [params, query, search, setParams]);
+
+  const term = query.trim().toLowerCase();
+  const filtered = useMemo(() => {
+    if (!term) return instances;
+    const id = term.replace(/^#/, '');
+    return instances.filter(item => (item.name || item.runtime).toLowerCase().includes(term)
+      || (id && String(item.instance_id).includes(id)));
+  }, [instances, term]);
+  const requested = Number(params.get('page'));
+  const pageCount = capacity ? Math.ceil(filtered.length / capacity) : 0;
+  const page = Number.isSafeInteger(requested) && requested > 0 ? Math.min(requested, pageCount || 1) : 1;
+  const start = (page - 1) * capacity;
+  function navigate(next: number) {
+    const updated = new URLSearchParams(params);
+    if (next === 1) updated.delete('page');
+    else updated.set('page', String(next));
+    setParams(updated, { replace: true });
+  }
+  return <section aria-labelledby="restored-instances-heading" className="flex min-h-0 flex-1 flex-col gap-3">
+    <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+      <div className="flex items-center gap-2">
+        <h2 id="restored-instances-heading" className="text-base font-semibold text-[var(--cm-ink)]">{zh ? '已恢复的实例' : 'Restored instances'}</h2>
+        <span aria-live="polite" className="text-sm tabular-nums text-[var(--cm-muted)]">
+          {term && filtered.length.toLocaleString(locale) + ' / '}{instances.length.toLocaleString(locale)}
+        </span>
+      </div>
+      <ExpandableSearch value={search} onChange={setSearch}
+        label={zh ? '搜索已恢复的实例' : 'Search restored instances'} placeholder={zh ? '实例名称或 ID' : 'Instance name or ID'} />
+    </div>
+    {!filtered.length && <p role="status" className="app-panel shrink-0 p-4 text-sm text-[var(--cm-muted)]">
+      {zh ? '没有匹配的实例。' : 'No matching instances.'}
+    </p>}
+    <ul ref={grid} className="m-0 grid min-h-[5rem] min-w-0 flex-1 list-none auto-rows-[5rem] grid-cols-[repeat(auto-fill,minmax(min(100%,21rem),1fr))] content-start gap-3 p-0">
+      {filtered.slice(start, start + capacity).map(instance => (
         <RestoreInstanceCard key={instance.instance_id} instance={instance} scope={scope} userID={userID} zh={zh} />
       ))}
     </ul>
-    {pageCount > 1 && <div className="flex flex-wrap items-center justify-end gap-2">
-      <span aria-live="polite">{activePage + 1} / {pageCount}</span>
-      <Button className="max-md:!min-h-11" disabled={activePage === 0} onClick={() => setPage(activePage - 1)}>{zh ? '上一页' : 'Previous'}</Button>
-      <Button className="max-md:!min-h-11" disabled={activePage + 1 === pageCount} onClick={() => setPage(activePage + 1)}>{zh ? '下一页' : 'Next'}</Button>
-    </div>}
-  </>;
+    {(pageCount > 1 || (!capacity && filtered.length > 1)) && <form aria-label={zh ? '实例分页' : 'Instance pagination'} className="flex shrink-0 flex-wrap items-center justify-end gap-2 text-sm tabular-nums"
+      onSubmit={event => {
+        event.preventDefault();
+        navigate(Number(new FormData(event.currentTarget).get('page')));
+      }}>
+      <Button type="button" className="max-md:!min-h-11 max-md:!min-w-11 max-md:!px-2" disabled={page === 1}
+        aria-label={zh ? '上一页' : 'Previous'} onClick={() => navigate(page - 1)}>
+        <ChevronLeft size={16} aria-hidden="true" /><span className="max-md:hidden">{zh ? '上一页' : 'Previous'}</span>
+      </Button>
+      <input key={page} className="app-input w-16 !px-1 text-center max-md:!min-h-11" aria-label={zh ? '页码' : 'Page number'}
+        name="page" type="number" inputMode="numeric" required min={1} max={pageCount} defaultValue={page}
+        onFocus={event => event.currentTarget.select()} />
+      <span aria-live="polite"><span className="sr-only">{page}</span> / {pageCount}</span>
+      <Button type="submit" className="!min-w-11 !px-2 max-md:!min-h-11">{zh ? '跳转' : 'Go'}</Button>
+      <Button type="button" className="max-md:!min-h-11 max-md:!min-w-11 max-md:!px-2" disabled={page === pageCount}
+        aria-label={zh ? '下一页' : 'Next'} onClick={() => navigate(page + 1)}>
+        <span className="max-md:hidden">{zh ? '下一页' : 'Next'}</span><ChevronRight size={16} aria-hidden="true" />
+      </Button>
+    </form>}
+  </section>;
 }
 
 export default function TrialRestoreResultPage() {
@@ -164,50 +167,44 @@ export default function TrialRestoreResultPage() {
   const result = useQuery({ queryKey: ['trial-runtime-result', userID], queryFn: ({ signal }) => getTrialRuntimeResult(signal), enabled: !!userID, retry: false });
   const data = result.data;
   const scope = data && (data.restore_run_id || data.backup_id);
+  const report = useMutation({
+    mutationFn: async () => {
+      if (data) await downloadRestoreReport(data, locale);
+    },
+  });
   const teams = data?.teams?.length ? data.teams : data?.team ? [data.team] : [];
-  const resourceLinks = [
-    ...(data?.ai_gateway ? [{ to: '/admin/ai-gateway', label: zh ? 'AI 网关' : 'AI Gateway' }] : []),
-    ...(data?.skill_hub ? [{ to: '/skill-hub', label: 'Skill Hub' }] : []),
-    ...(data?.resources ? [
-      { to: '/admin/settings', label: zh ? '平台设置' : 'Platform settings' },
-      { to: '/admin/security/reports', label: zh ? '扫描报告' : 'Scan reports' },
-      { to: '/admin/secplane/trust/egress-private', label: zh ? '出站例外' : 'Egress exceptions' },
-    ] : []),
+  const resources = [
+    ...(data?.ai_gateway ? [zh ? 'AI 网关' : 'AI Gateway'] : []),
+    ...(data?.skill_hub ? ['Skill Hub'] : []),
+    ...(data?.resources ? (zh ? ['平台设置', '扫描报告', '出站例外'] : ['Platform settings', 'Scan reports', 'Egress exceptions']) : []),
   ];
-  const hasResources = teams.length > 0 || resourceLinks.length > 0;
+  const hasResources = teams.length > 0 || resources.length > 0;
 
-  return <UserLayout title={title}>
-    <section aria-label={title} className="space-y-4">
+  return <UserLayout title={title} fillHeight scrollableMain>
+    <section aria-label={title} className="flex h-full shrink-0 flex-col gap-4">
       {result.isPending && <p role="status">{t('common.loading')}</p>}
       {result.isError && <div role="alert" className="app-panel flex flex-wrap items-center gap-3 p-4">
         <p>{zh ? '无法读取恢复结果。' : 'Could not load the restore results.'}</p>
         <button type="button" className="app-button-secondary max-md:min-h-11" onClick={() => void result.refetch()}>{zh ? '重试' : 'Retry'}</button>
       </div>}
-      {data && <Badge appearance="tint" color="success">
-        {zh ? '隔离运行入口已启用' : 'Isolated runtime access enabled'}
-      </Badge>}
-      {hasResources && <section className="app-panel min-w-0 space-y-2 p-4" aria-labelledby="restored-resources-heading">
+      {data?.restore_run_id && <Button className="shrink-0 self-start max-md:!min-h-11" disabled={report.isPending} onClick={() => report.mutate()}>
+        {report.isPending ? (zh ? '正在生成报告…' : 'Preparing report…') : (zh ? '下载验收报告' : 'Download acceptance report')}
+      </Button>}
+      {report.isError && <p role="alert">{zh ? '报告生成失败，请重试。' : 'Could not generate the report. Try again.'}</p>}
+      {hasResources && <section className="app-panel min-w-0 shrink-0 space-y-2 p-4" aria-labelledby="restored-resources-heading">
         <h2 id="restored-resources-heading" className="text-base font-semibold text-[var(--cm-ink)]">{zh ? '已恢复的资源' : 'Restored resources'}</h2>
         <ul className="m-0 flex min-w-0 list-none flex-wrap items-center gap-x-5 gap-y-1 p-0 text-sm">
           {teams.map((team) => <li key={team.team_id} className="min-w-0 max-w-full">
-            <Link className={textLink} to={`/teams/${team.team_id}`}
-              aria-label={zh ? `打开恢复的团队 ${team.name} #${team.team_id}` : `Open restored team ${team.name} #${team.team_id}`}>
-              <span className="truncate" title={team.name}>{team.name}</span>
-            </Link>
+            <span className="block truncate" title={team.name}>{team.name}</span>
           </li>)}
-          {resourceLinks.map(({ to, label }) => <li key={to}><Link className={textLink} to={to}>{label}</Link></li>)}
+          {resources.map(label => <li key={label}>{label}</li>)}
         </ul>
       </section>}
       {data && !hasResources && data.instances.length === 0 && <p className="app-panel p-4 text-sm text-[var(--cm-muted)]">
         {zh ? '当前账号没有可查看的恢复结果。' : 'There are no restore results available to this account.'}
       </p>}
-      {userID && scope && data && data.instances.length > 0 && <section aria-labelledby="restored-instances-heading" className="space-y-3">
-        <div className="flex flex-wrap items-center gap-x-2">
-          <h2 id="restored-instances-heading" className="text-base font-semibold text-[var(--cm-ink)]">{zh ? '已恢复的实例' : 'Restored instances'}</h2>
-          <span className="text-sm tabular-nums text-[var(--cm-muted)]">{data.instances.length.toLocaleString(locale)}</span>
-        </div>
-        <RestoreInstanceList key={userID + ':' + scope} instances={data.instances} scope={scope} userID={userID} zh={zh} />
-      </section>}
+      {userID && scope && data && data.instances.length > 0 &&
+        <RestoreInstanceList key={userID + ':' + scope} instances={data.instances} scope={scope} userID={userID} zh={zh} />}
     </section>
   </UserLayout>;
 }

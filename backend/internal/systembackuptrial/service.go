@@ -42,7 +42,28 @@ var errReadback = errors.New("trial readback mismatch")
 var errArtifactChanged = errors.New("trial ciphertext differs from the checked backup")
 var errRestoreTargetConflict = errors.New("the nonempty trial target differs from the selected backup")
 
+type WorkspaceProgress struct {
+	Completed int    `json:"completed"`
+	Total     int    `json:"total"`
+	Entries   int64  `json:"entries,omitempty"`
+	Bytes     int64  `json:"bytes,omitempty"`
+	Instance  string `json:"instance_id,omitempty"`
+}
+
 type Task struct {
+	ArchiveDeleted           bool   `json:"archive_deleted,omitempty"`
+	RetryOf                  string `json:"retry_of,omitempty"`
+	retryRequest             []byte
+	retryProfile             string
+	Progress                 WorkspaceProgress `json:"progress"`
+	Kind                     string            `json:"kind,omitempty"`
+	Started                  int64             `json:"started_ms,omitempty"`
+	Finished                 int64             `json:"finished_ms,omitempty"`
+	Actor                    int               `json:"actor_id,omitempty"`
+	ArchiveBytes             int64             `json:"archive_bytes,omitempty"`
+	HistoryError             bool              `json:"history_error,omitempty"`
+	placement                string
+	liteDigest               string
 	ID                       string                   `json:"id"`
 	Operation                string                   `json:"operation,omitempty"`
 	BackupID                 string                   `json:"backup_id,omitempty"`
@@ -64,6 +85,7 @@ type Task struct {
 }
 
 type Readiness struct {
+	RuntimeAdmitted bool                    `json:"runtime_admitted,omitempty"`
 	Missing         []string                `json:"missing"`
 	RestoreMissing  []string                `json:"restore_missing"`
 	Environment     *trialEnvironmentStatus `json:"environment,omitempty"`
@@ -73,9 +95,11 @@ type Readiness struct {
 }
 
 type Service struct {
+	db                  *sql.DB
 	env                 func(string) string
 	instanceProfile     *trialEnvironment
 	environmentJobs     func(string) (environmentJobs, error)
+	runtimeCounts       map[string]int
 	runtimeResult       []runtimeRestoreInstance
 	runtimeTeam         *runtimeRestoreTeam
 	runtimeTeams        []runtimeRestoreTeam
@@ -89,6 +113,8 @@ type Service struct {
 	checking            bool
 	downloadTickets     map[string]trialDownloadTicket
 }
+
+func (s *Service) SetDatabase(db *sql.DB) { s.db = db }
 
 func New(env func(string) string) *Service { return &Service{env: env} }
 
@@ -309,6 +335,8 @@ type artifact struct {
 }
 
 type manifest struct {
+	SourceImage   string                      `json:"source_image,omitempty"`
+	SourceStorage string                      `json:"source_storage,omitempty"`
 	Lite          *staging.Receipt            `json:"lite_workspaces,omitempty"`
 	SourceUUID    string                      `json:"source_uuid"`
 	SHA256        string                      `json:"snapshot_sha256"`
@@ -611,6 +639,7 @@ func (s *Service) readiness(ctx context.Context) Readiness {
 	environment := s.environment(ctx, false)
 	result := Readiness{Environment: &environment}
 	if environment.Profile != nil {
+		result.RuntimeAdmitted = s.runtimeAdmitted(*environment.Profile)
 		result.ResetPending = errors.Is(s.checkTrialTargetReset(*environment.Profile), errTrialResetPending)
 		result.Details = newReadinessDetails(environment.Profile.Side)
 		if environment.State == "registered" {

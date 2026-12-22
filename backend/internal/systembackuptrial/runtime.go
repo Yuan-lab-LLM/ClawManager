@@ -282,6 +282,7 @@ func (s *Service) InitializeRuntime(ctx context.Context, cfg *config.Config, bac
 	if m.Team == nil || m.Team.Combined {
 		s.runtimeResult = s.describeRuntimeResult(bundle, items)
 	}
+	s.runtimeCounts = m.Counts
 	s.runtimeAIGateway = domain.HasTrialAIGateway(bundle.snapshot)
 	s.runtimeResources = domain.HasTrialResources(bundle.snapshot)
 	if skillRoot != nil {

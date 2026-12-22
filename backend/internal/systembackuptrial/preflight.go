@@ -13,6 +13,7 @@ import (
 )
 
 type restorePreflight struct {
+	Comparison       *restoreComparison       `json:"comparison,omitempty"`
 	BackupID         string                   `json:"backup_id"`
 	Readback         bool                     `json:"readback_verified"`
 	CiphertextSHA256 string                   `json:"ciphertext_sha256,omitempty"`
@@ -139,9 +140,31 @@ func (s *Service) restoreTargets(ctx context.Context, bundle restoredArtifact, p
 	return target, nil
 }
 
+// A return to management mode leaves the previously admitted site intact.
+// Keep read-only inspection available, but never offer to replace that site.
+func (s *Service) runtimeAdmitted(p trialEnvironment) bool {
+	if p.Side != "target" || p.Source.LiteSiteSnapshotUID == "" {
+		return false
+	}
+	root, err := s.openWorkspaceTarget()
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	_, err = root.Lstat(runtimeAdmissionFile)
+	return err == nil
+}
+
 func (s *Service) checkRestoreArtifact(ctx context.Context, id string) (result restorePreflight) {
 	result.BackupID = id
 	if profile, err := s.environmentProfile(); err == nil {
+		if s.runtimeAdmitted(profile) {
+			defer func() {
+				if result.Readback {
+					result.Missing = "target_runtime_admitted"
+				}
+			}()
+		}
 		if err := s.checkTrialTargetReset(profile); errors.Is(err, errTrialResetPending) {
 			result.Missing = category(err)
 			return result
@@ -172,6 +195,7 @@ func (s *Service) checkRestoreArtifact(ctx context.Context, id string) (result r
 	}
 	result.Readback, result.Counts = true, m.Counts
 	result.CiphertextSHA256 = bundle.ciphertextSHA256
+	result.Comparison = s.compareRestore(ctx, bundle)
 	if m.Hermes != nil {
 		result.Hermes = &m.Hermes.historyReceipt
 	}
@@ -240,4 +264,53 @@ func (s *Service) checkRestoreArtifact(ctx context.Context, id string) (result r
 		}
 	}
 	return result
+}
+
+type restoreComparison struct {
+	Format        string         `json:"format"`
+	SourceImage   string         `json:"source_image,omitempty"`
+	TargetImage   string         `json:"target_image,omitempty"`
+	SourceStorage string         `json:"source_storage,omitempty"`
+	TargetStorage string         `json:"target_storage,omitempty"`
+	Rows          map[string]int `json:"target_rows,omitempty"`
+}
+
+// These totals describe the live target, including bootstrap records. Only the
+// normal restore transaction can decide whether existing rows may be reused.
+func (s *Service) compareRestore(ctx context.Context, b restoredArtifact) *restoreComparison {
+	m := b.manifest
+	out := &restoreComparison{Format: b.snapshot.Version, SourceImage: m.SourceImage, SourceStorage: m.SourceStorage}
+	p, err := s.environmentProfile()
+	if err != nil || p.Side != "target" {
+		return out
+	}
+	out.TargetImage = p.Target.Image
+	out.TargetStorage = p.Target.WorkspaceStorageClass
+	db, name, err := s.database("RESTORE_READ")
+	if err != nil {
+		return out
+	}
+	defer db.Close()
+	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	target := domain.DrillTarget{Database: name, ServerUUID: s.value("RESTORE_UUID"), CheckIsolation: func(ctx context.Context) error {
+		if s.value("RESTORE_ISOLATED") != "true" {
+			return domain.ErrIsolation
+		}
+		return ctx.Err()
+	}}
+	if domain.CheckTrialTargetReader(probe, db, target) != nil {
+		return out
+	}
+	out.Rows = map[string]int{}
+	for _, table := range []string{"users", "instances", "teams", "llm_models", "skills", "openclaw_config_bundles", "system_image_settings", "enterprise_auth_settings", "northbound_admin_settings", "user_quotas", "routing_classifier_settings", "openclaw_config_resources"} {
+		if _, included := m.Counts[table]; !included {
+			continue
+		}
+		var count int
+		if db.QueryRowContext(probe, "SELECT COUNT(*) FROM "+table).Scan(&count) == nil {
+			out.Rows[table] = count
+		}
+	}
+	return out
 }
