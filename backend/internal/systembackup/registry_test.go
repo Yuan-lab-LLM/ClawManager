@@ -57,6 +57,15 @@ func TestCoverageRejectsUnknownObjectsAndInjection(t *testing.T) {
 	}
 }
 
+func TestTrialControlTablesAreReferenceOnly(t *testing.T) {
+	for name, classification := range map[string]string{"trial_backup_history": "secret", "trial_restore_checks": "internal"} {
+		policy, ok := Policy(name)
+		if !ok || policy.Category != "system_backup" || policy.Classification != classification || policy.BackupStrategy != "metadata_only" || policy.RestoreStrategy != "reference_only" {
+			t.Errorf("trial records %s must stay local: %+v", name, policy)
+		}
+	}
+}
+
 func TestRuntimeManagementCoordinationIsReferenceOnly(t *testing.T) {
 	for name, classification := range map[string]string{
 		"runtime_management_operations":     "secret",

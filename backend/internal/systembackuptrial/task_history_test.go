@@ -50,7 +50,12 @@ func TestHistoryArchiveStatus(t *testing.T) {
 	if got := s.archiveState(t.Context(), entry, true); got != "verified" {
 		t.Fatal(got)
 	}
-	if err := root.WriteFile(r.Name, make([]byte, r.Size), 0600); err != nil {
+	// Sealed files are read-only. Replace the directory entry with a damaged
+	// file of the same size and permissions, as an unprivileged owner can.
+	if err := root.WriteFile("damaged.trial", make([]byte, r.Size), 0400); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Rename("damaged.trial", r.Name); err != nil {
 		t.Fatal(err)
 	}
 	if got := s.archiveState(t.Context(), entry, true); got != "changed" {
