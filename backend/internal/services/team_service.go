@@ -3059,7 +3059,11 @@ func (s *teamService) writeLiteTeamMemberIdentityFiles(instance *models.Instance
 		identity := map[string]string{teamAgentsFileName: buildTeamMemberAgentsMarkdown(team, member), teamSoulFileName: buildTeamMemberSoulMarkdown(member, normalizedTeamCommunicationMode(team.CommunicationMode))}
 		return s.nativeTeamPrivate(context.Background(), instance, "identity", identity, teamNativeDocuments(rosterJSON, ""))
 	}
+	return writeLiteTeamMemberIdentityOnLocalVolume(instance, team, member, rosterJSON)
+}
 
+func writeLiteTeamMemberIdentityOnLocalVolume(instance *models.Instance, team *models.Team, member plannedTeamMember, rosterJSON string) error {
+	workspacePath := strings.TrimSpace(*instance.WorkspacePath)
 	if err := os.MkdirAll(workspacePath, 0755); err != nil {
 		return fmt.Errorf("failed to prepare Lite Team identity workspace: %w", err)
 	}
