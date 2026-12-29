@@ -3,10 +3,12 @@
 
 import argparse
 from datetime import datetime
+import hashlib
 import ipaddress
 import json
 from pathlib import Path, PurePosixPath
 import re
+import subprocess
 import sys
 
 
@@ -119,15 +121,25 @@ def pro_history_registration(source):
 
 
 def validate(config):
-    require_fields(config, {"migration_catalog_sha256", "target_isolation_confirmed", "source", "target"}, {"instance_contents"}, "registration")
-    if not matches(config["migration_catalog_sha256"], SHA256) or config["target_isolation_confirmed"] is not True:
+    if not isinstance(config, dict) or type(config.get("deferred_target", False)) is not bool:
+        raise ValueError("deferred_target must be a boolean")
+    deferred = config.get("deferred_target", False)
+    standalone = deferred and "target" not in config
+    required = {"migration_catalog_sha256", "source"}
+    if not standalone:
+        required.update({"target", "target_isolation_confirmed"})
+    require_fields(config, required, {"instance_contents", "deferred_target"}, "registration")
+    if not matches(config["migration_catalog_sha256"], SHA256) or (not standalone and config["target_isolation_confirmed"] is not True):
         raise ValueError("a pinned migration catalog and confirmed target isolation are required")
     for side, accounts in ACCOUNT_FIELDS.items():
+        if standalone and side == "target":
+            continue
         placement = config[side]
         required = PLACEMENT | accounts | {"prepare"}
         optional = OPTIONAL_PLACEMENT.copy()
         if side == "source":
-            optional.update({"hermes_history", "native_history", "workspace_files", "team_backup", "team_backups", "lite_site_snapshot_uid",
+            optional.update({"offsite_endpoint", "offsite_secret", "hermes_history", "native_history", "workspace_files", "team_backup", "team_backups", "lite_site_snapshot_uid",
+                             "schedule_workspace_claim", "schedule_workspace_uid",
                              "ai_gateway_backup", "skill_hub_backup", "resources_backup",
                              "openclaw_config_backup", "site_settings_backup"})
         if side == "target":
@@ -136,9 +148,9 @@ def validate(config):
         require_fields(placement, required, optional, side)
         if not matches(placement["namespace"], LABEL) or not matches(placement["image"], IMAGE):
             raise ValueError(f"invalid namespace or unpinned image in {side}")
-        structured = {"namespace", "image", "prepare", "hermes_history", "native_history", "workspace_files",
+        structured = {"offsite_endpoint", "namespace", "image", "prepare", "hermes_history", "native_history", "workspace_files",
                       "runtime_activation", "team_backup", "team_backups", "ai_gateway_backup", "skill_hub_backup", "resources_backup",
-                      "openclaw_config_backup", "site_settings_backup", "lite_site_snapshot_uid"}
+                      "openclaw_config_backup", "site_settings_backup", "lite_site_snapshot_uid", "schedule_workspace_uid"}
         if any(not dns_name(value) for key, value in placement.items() if key not in structured):
             raise ValueError(f"invalid resource name in {side}")
         if ("workspace_storage_class" in placement and "workspace_claim" not in placement) or placement.get("workspace_claim") == placement["artifact_claim"]:
@@ -177,7 +189,27 @@ def validate(config):
                     any(type(workspace[key]) is not int or not 0 < workspace[key] < 2**31 for key in ("user_id", "instance_id"))):
                 raise ValueError("workspace file selection requires a registered snapshot, instance and approved relative root")
         job = placement["prepare"]
-        require_fields(job, PREPARATION, set(), f"{side}.prepare")
+        extra = {"alert_webhook_secret", "node_hostname"}
+        extra.update({"resource_prefix", "cleanup_secret"} if side == "source" else {"recovery_endpoint", "recovery_secret", "runtime_pools", "gateway_reuse"})
+        require_fields(job, PREPARATION, extra, f"{side}.prepare")
+        if "runtime_pools" in job:
+            plan = job["runtime_pools"]
+            require_fields(plan, {"agent_secret", "backend_service", "images", "trusted_proxy_cidrs",
+                                  "workspace_uid", "volume_name"}, set(), "runtime pools")
+            if (placement["service_account"] == "default" or not placement.get("runtime_activation", {}).get("enable_runtime_pools")
+                    or not matches(plan["workspace_uid"], UUID) or not dns_name(plan["volume_name"])
+                    or not matches(plan["backend_service"], LABEL) or not plan["backend_service"][0].isalpha()
+                    or not isinstance(plan["images"], dict) or not plan["images"]
+                    or any(k not in {"hermes", "openclaw", "opencode", "deepseek-harness"} or not matches(v, IMAGE)
+                           for k, v in plan["images"].items())
+                    or not isinstance(plan["trusted_proxy_cidrs"], str)
+                    or any("/" not in cidr or not ipaddress.ip_network(cidr).prefixlen
+                           for cidr in plan["trusted_proxy_cidrs"].split(","))):
+                raise ValueError("invalid target runtime pool registration")
+        if "resource_prefix" in job and (not matches(job["resource_prefix"], LABEL) or len(job["resource_prefix"]) > 40):
+            raise ValueError("invalid source resource prefix")
+        if "node_hostname" in job and not dns_name(job["node_hostname"]):
+            raise ValueError("invalid preparation node hostname")
         if not matches(job["revision"], LABEL) or not matches(job["job_name"], LABEL):
             raise ValueError(f"invalid Job name or revision in {side}")
         if any(not dns_name(job[key]) for key in ("service_account", "profile_configmap", "owner_dsn_secret", "ca_configmap")):
@@ -191,10 +223,48 @@ def validate(config):
             raise ValueError(f"invalid MySQL identity in {side}")
         if any(type(job[key]) is not int or not 0 < job[key] < 2**31 for key in ("run_as_user", "run_as_group", "volume_group")):
             raise ValueError(f"invalid non-root IDs in {side}")
+        recovery = side == "target" and bool({"recovery_endpoint", "recovery_secret"} & job.keys())
+        if recovery and (not dns_name(job.get("recovery_secret")) or
+                         job["recovery_secret"] in output_secrets(placement, side) + [job["owner_dsn_secret"], placement.get("team_redis_secret")]):
+            raise ValueError("recovery storage requires a dedicated Secret")
+        if "offsite_endpoint" in placement or recovery:
+            if placement["service_account"] == "default":
+                raise ValueError("managed storage requires a dedicated CM service account")
+            address = job.get("recovery_endpoint") if recovery else placement["offsite_endpoint"]
+            host, sep, port = address.partition(":") if isinstance(address, str) else ("", "", "")
+            if ((not recovery and "offsite_secret" not in placement) or not dns_name(host)
+                    or (sep and (not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535))):
+                raise ValueError("managed offsite storage requires a dedicated Secret and host[:port]")
         outputs = output_secrets(placement, side)
+        extra_secrets = [job[key] for key in ("alert_webhook_secret", "cleanup_secret") if key in job]
+        if "runtime_pools" in job:
+            extra_secrets.append(job["runtime_pools"]["agent_secret"])
+        if "gateway_reuse" in job:
+            reuse = job["gateway_reuse"]
+            require_fields(reuse, {"backup_id", "previous_database", "previous_read_secret", "model_ids"}, set(), "gateway reuse")
+            ids = reuse["model_ids"]
+            if ("runtime_pools" not in job or "lite_site_snapshot_uid" not in config["source"]
+                    or not matches(reuse["backup_id"], re.compile(r"[a-f0-9]{32}"))
+                    or not matches(reuse["previous_database"], DATABASE)
+                    or not reuse["previous_database"].startswith("cm_drill_trial_")
+                    or reuse["previous_database"] == job["database"]
+                    or not isinstance(ids, list) or len(ids) > 256
+                    or any(type(i) is not int or not 0 < i < 2**31 for i in ids)
+                    or len(ids) != len(set(ids))):
+                raise ValueError("invalid gateway reuse plan for target Lite restore")
+            extra_secrets.append(reuse["previous_read_secret"])
+        reserved = outputs + [job["owner_dsn_secret"], placement.get("offsite_secret"), placement.get("team_redis_secret"),
+                              job.get("recovery_secret")]
+        if ("cleanup_secret" in job and not placement.get("offsite_endpoint")) or any(
+                not dns_name(name) or name in reserved or extra_secrets.count(name) != 1 for name in extra_secrets):
+            raise ValueError("webhook, runtime agent, previous reader and cleanup each require their own Secret; cleanup requires managed storage")
+        if placement.get("offsite_secret") in outputs + [job["owner_dsn_secret"]]:
+            raise ValueError("offsite storage requires a dedicated Secret")
         if job["service_account"] == placement["service_account"] or len(set(outputs)) != len(outputs) or job["owner_dsn_secret"] in outputs:
             raise ValueError(f"preparation and application identities or Secrets overlap in {side}")
-    source, target = config["source"], config["target"]
+    source, target = config["source"], config.get("target", {})
+    if deferred and ("instance_contents" in config or {"hermes_history", "native_history", "workspace_files"} & source.keys()):
+        raise ValueError("deferred recovery supports database and Lite site backups, not per-instance adapters")
     if not isinstance(source.get("ai_gateway_backup", False), bool):
         raise ValueError("source.ai_gateway_backup must be a boolean")
     if not isinstance(source.get("resources_backup", False), bool):
@@ -204,15 +274,22 @@ def validate(config):
         if not isinstance(enabled, bool) or (enabled and source.get(base) is not True):
             raise ValueError(f"source.{extension} requires source.{base}")
     skill_hub = source.get("skill_hub_backup", False)
-    if not isinstance(skill_hub, bool) or skill_hub != ("skill_hub_claim" in target):
+    if not isinstance(skill_hub, bool) or (not standalone and skill_hub != ("skill_hub_claim" in target)):
         raise ValueError("source.skill_hub_backup requires a dedicated target.skill_hub_claim")
-    if skill_hub and target["skill_hub_claim"] in {target["artifact_claim"], target.get("workspace_claim")}:
+    if not standalone and skill_hub and target["skill_hub_claim"] in {target["artifact_claim"], target.get("workspace_claim")}:
         raise ValueError("target.skill_hub_claim overlaps the archive or workspace")
     validate_team_backup(config, source, target)
+    if source.keys() & {"schedule_workspace_claim", "schedule_workspace_uid"}:
+        if (not source.get("lite_site_snapshot_uid") or not source.get("schedule_workspace_claim") or
+                not matches(source.get("schedule_workspace_uid", ""), UUID) or
+                source["schedule_workspace_uid"] == source["lite_site_snapshot_uid"] or
+                source["schedule_workspace_claim"] in (source.get("workspace_claim"), source["artifact_claim"])):
+            raise ValueError("Scheduled Lite backups require a distinct live workspace claim and UID")
     if "lite_site_snapshot_uid" in source:
         if (not matches(source["lite_site_snapshot_uid"], UUID) or not source.get("workspace_claim") or
-                not target.get("workspace_claim") or target.get("workspace_storage_class") != target["instance_storage_class"] or
-                not target.get("runtime_activation") or
+                (not standalone and (not target.get("workspace_claim") or
+                                     target.get("workspace_storage_class") != target["instance_storage_class"] or
+                                     not target.get("runtime_activation"))) or
                 "instance_contents" in config or
                 source.keys() & {"hermes_history", "native_history", "workspace_files"} or
                 any(team["snapshot_claim_uid"] != source["lite_site_snapshot_uid"] for team in registered_teams(source))):
@@ -235,6 +312,8 @@ def validate(config):
         if runtime != "hermes" and any(pro[key] != "/config" and not pro[key].startswith("/config/")
                                        for key in ("source_project_root", "target_project_root")):
             raise ValueError("Native Pro project roots must be inside the instance volume mounted at /config")
+    if standalone:
+        return
     if not target["namespace"].startswith("cm-drill-") or not target["prepare"]["database"].startswith("cm_drill_trial_"):
         raise ValueError("the target namespace and database must be trial-isolated")
     if source["prepare"]["server_uuid"] == target["prepare"]["server_uuid"]:
@@ -282,16 +361,16 @@ def validate_team_registration(config, source, target, team):
         datetime.fromisoformat(snapshot_at.replace("Z", "+00:00"))
     except ValueError as exc:
         raise ValueError("invalid Team snapshot time") from exc
+    if target and (not target.get("workspace_claim") or target.get("workspace_storage_class") != target["instance_storage_class"]
+                   or not target.get("team_redis_secret") or target["team_redis_secret"] in output_secrets(target, "target")
+                   or not matches(target.get("team_manager_service", "clawmanager-gateway"), LABEL)
+                   or not target.get("runtime_activation") or not matches(team_owner_namespace(team, target), LABEL)):
+        raise ValueError("Team backup requires an isolated workspace, Redis and runtime entry registration on the registered target")
     if (any(type(team[key]) is not int or not 0 < team[key] < 2**31 for key in ("team_id", "user_id"))
             or not dns_name(team["source_claim"]) or not matches(team["stop_operation_id"], UUID) or not matches(team["snapshot_claim_uid"], UUID)
             or not source.get("workspace_claim") or source["workspace_claim"] == team["source_claim"]
-            or not target.get("workspace_claim") or target.get("workspace_storage_class") != target["instance_storage_class"]
-            or not target.get("team_redis_secret") or target["team_redis_secret"] in output_secrets(target, "target")
-            or not matches(target.get("team_manager_service", "clawmanager-gateway"), LABEL)
-            or not target.get("runtime_activation")
-            or not matches(team_owner_namespace(team, target), LABEL)
             or "instance_contents" in config or {"hermes_history", "native_history", "workspace_files"} & source.keys()):
-        raise ValueError("Team backup requires stopped Teams, separate snapshot, isolated workspace, Redis and runtime entry registration")
+        raise ValueError("Team backup requires stopped Teams and a separate snapshot")
 
 
 def instance_placement(config, entry):
@@ -337,7 +416,7 @@ def validate_instance_contents(config):
 
 
 def template_inputs(config, side):
-    local, source, target = config[side], config["source"], config["target"]
+    local, source, target = config[side], config["source"], config.get("target", {})
     job = local["prepare"]
     claims = [local["artifact_claim"]]
     if "workspace_claim" in local:
@@ -346,6 +425,7 @@ def template_inputs(config, side):
     claims = list(dict.fromkeys(claims))
     return {
         "NAMESPACE": local["namespace"], "APP_IMAGE_DIGEST": local["image"],
+        "PREPARE_NODE_SELECTOR": json.dumps({"kubernetes.io/hostname": job["node_hostname"]} if "node_hostname" in job else {}),
         "APP_SERVICE_ACCOUNT": local["service_account"], "PREPARE_SERVICE_ACCOUNT": job["service_account"],
         "PREPARE_JOB_NAME": job["job_name"], "PROFILE_REVISION": job["revision"],
         "LOCAL_OUTPUT_SECRET_NAMES_JSON": json.dumps(output_secrets(local, side)),
@@ -353,9 +433,9 @@ def template_inputs(config, side):
         "PREPARE_UID": str(job["run_as_user"]), "PREPARE_GID": str(job["run_as_group"]),
         "TRIAL_VOLUME_GID": str(job["volume_group"]), "MYSQL_DATABASE": job["database"],
         "MYSQL_ACCOUNT_HOST": job["account_host"], "MIGRATION_CATALOG_SHA256": config["migration_catalog_sha256"],
-        "SOURCE_MYSQL_UUID": source["prepare"]["server_uuid"], "TARGET_MYSQL_UUID": target["prepare"]["server_uuid"],
-        "TARGET_NAMESPACE": target["namespace"], "TARGET_INSTANCE_STORAGE_CLASS": target["instance_storage_class"],
-        "TARGET_ISOLATION_CONFIRMED": "true", "ARCHIVE_WRITE_MOUNT_READ_ONLY": "false" if side == "source" else "true",
+        "SOURCE_MYSQL_UUID": source["prepare"]["server_uuid"], "TARGET_MYSQL_UUID": target["prepare"]["server_uuid"] if target else "",
+        "TARGET_NAMESPACE": target.get("namespace", ""), "TARGET_INSTANCE_STORAGE_CLASS": target.get("instance_storage_class", ""),
+        "TARGET_ISOLATION_CONFIRMED": "true" if target else "false", "ARCHIVE_WRITE_MOUNT_READ_ONLY": "false" if side == "source" else "true",
         "WORKSPACE_MOUNT_READ_ONLY": "true" if side == "source" else "false",
         "ENVIRONMENT_PROFILE_CONFIGMAP": job["profile_configmap"], "MYSQL_OWNER_DSN_SECRET": job["owner_dsn_secret"],
         "MYSQL_CA_CONFIGMAP": job["ca_configmap"], "ARTIFACT_PVC": local["artifact_claim"],
@@ -382,11 +462,66 @@ def resource(api_version, kind, namespace, name, **fields):
     return {"apiVersion": api_version, "kind": kind, "metadata": {"namespace": namespace, "name": name}, **fields}
 
 
+def reprepare_binding(config, side, job, readiness):
+    """Bind an observed, suspended platform archive Job to exactly one admitted site."""
+    target = config["target"]
+    namespace = target["namespace"]
+    activation = target.get("runtime_activation")
+    if side != "target" or not activation or not config["source"].get("lite_site_snapshot_uid"):
+        raise ValueError("archive preparation requires a registered Lite target")
+    if not isinstance(job, dict) or not isinstance(readiness, dict):
+        raise ValueError("expected Job and readiness objects")
+    current = readiness.get("reprepare")
+    if (readiness.get("runtime_admitted") is not True or not isinstance(current, dict)
+            or not matches(current.get("restore_run_id"), SHA256)
+            or not matches(current.get("backup_id"), re.compile("[0-9a-f]{32}"))
+            or current.get("state") not in ("unregistered", "failed")):
+        raise ValueError("expected an admitted restore without a live archive job")
+    meta, spec, status = (job.get(key, {}) for key in ("metadata", "spec", "status"))
+    if not all(isinstance(obj, dict) for obj in (meta, spec, status)):
+        raise ValueError("invalid archive Job structure")
+    name, uid = meta.get("name"), meta.get("uid")
+    if (job.get("apiVersion") != "batch/v1" or job.get("kind") != "Job"
+            or not matches(name, LABEL) or not matches(uid, UUID) or meta.get("namespace") != namespace
+            or meta.get("deletionTimestamp") or name == target["prepare"]["job_name"]
+            or spec.get("suspend") is not True or spec.get("backoffLimit") != 0
+            or spec.get("parallelism", 1) != 1 or spec.get("completions", 1) != 1
+            or any(status.get(k) for k in ("active", "succeeded", "failed", "terminating", "startTime"))):
+        raise ValueError("expected a fresh, suspended single-use archive Job in the target namespace")
+    template = spec.get("template")
+    if (not isinstance(template, dict) or not isinstance(template.get("metadata"), dict)
+            or not isinstance(template.get("spec"), dict) or template["spec"].get("restartPolicy") != "Never"):
+        raise ValueError("invalid archive pod template")
+    annotations = template["metadata"].get("annotations")
+    required = {
+        "clawmanager.io/trial-operation": "archive-and-reprepare",
+        "clawmanager.io/trial-environment-revision": target["prepare"]["revision"],
+        "clawmanager.io/trial-deployment-uid": activation["uid"],
+        "clawmanager.io/trial-restore-run": current["restore_run_id"],
+        "clawmanager.io/trial-backup": current["backup_id"],
+    }
+    if not isinstance(annotations, dict) or any(annotations.get(k) != v for k, v in required.items()):
+        raise ValueError("archive Job does not match the registered deployment and restore run")
+    api = "rbac.authorization.k8s.io/v1"
+    key = "trial-reprepare-" + uid
+    role = resource(api, "Role", namespace, key, rules=[{
+        "apiGroups": ["batch"], "resources": ["jobs"], "resourceNames": [name], "verbs": ["get", "patch"],
+    }])
+    binding = resource(api, "RoleBinding", namespace, key,
+                       roleRef={"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": key},
+                       subjects=[{"kind": "ServiceAccount", "name": target["service_account"], "namespace": namespace}])
+    settings = resource("v1", "ConfigMap", namespace, key, immutable=True, data={
+        TRIAL_ENV + "REPREPARE_JOB_NAME": name, TRIAL_ENV + "REPREPARE_JOB_UID": uid,
+    })
+    return {"apiVersion": "v1", "kind": "List", "items": [role, binding, settings]}
+
+
 def registration_manifests(config, side):
-    source, target = config["source"], config["target"]
+    source, target = config["source"], config.get("target", {})
+    prefix = source["prepare"].get("resource_prefix", "trial")
     values = template_inputs(config, side)
     rendered = render_template(TEMPLATE.read_text(encoding="utf-8"), values, "workspace_claim" in config[side])
-    if side == "source" and source["cluster"] == target["cluster"]:
+    if side == "source" and not config.get("deferred_target") and source["cluster"] == target["cluster"]:
         api = "rbac.authorization.k8s.io/v1"
         name = source["prepare"]["job_name"] + "-target-key"
         role = resource(api, "Role", source["namespace"], name, rules=[{
@@ -401,6 +536,16 @@ def registration_manifests(config, side):
         name = target["prepare"]["job_name"] + "-inspect-runtime"
         rules = [{"apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["get"],
                   "resourceNames": [f"{runtime}-runtime" for runtime in ("hermes", "openclaw", "opencode", "deepseek-harness")]}]
+        if "runtime_pools" in target["prepare"]:
+            # Creation in a namespace is a distinct privilege. Never grant it in the
+            # default registration or grant patch/update/delete on runtime objects.
+            rules.extend([
+                {"apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["list", "create"]},
+                {"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["get", "list"]},
+                {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list"]},
+                {"apiGroups": [""], "resources": ["services"], "verbs": ["get"],
+                 "resourceNames": sorted({target["prepare"]["runtime_pools"]["backend_service"], "clawmanager-frontend"})},
+            ])
         claims = {entry["target_workspace_claim"] for entry in config.get("instance_contents", [])}
         if target.get("workspace_claim"):
             claims.add(target["workspace_claim"])
@@ -454,12 +599,26 @@ def registration_manifests(config, side):
                            roleRef={"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name},
                            subjects=[{"kind": "ServiceAccount", "name": target["service_account"], "namespace": ns}])
         rendered += "".join("---\n" + json.dumps(obj, indent=2) + "\n" for obj in (*leases, role, binding))
+    local = config[side]
+    managed = local.get("offsite_endpoint") if side == "source" else local["prepare"].get("recovery_endpoint")
+    if managed:
+        api = "rbac.authorization.k8s.io/v1"
+        ns = local["namespace"]
+        name = prefix + "-offsite-config" if side == "source" else "trial-recovery-store"
+        store_secret = local["offsite_secret"] if side == "source" else local["prepare"]["recovery_secret"]
+        role = resource(api, "Role", ns, name, rules=[{
+            "apiGroups": [""], "resources": ["secrets"], "resourceNames": [store_secret], "verbs": ["get", "patch"],
+        }])
+        binding = resource(api, "RoleBinding", ns, name,
+                           roleRef={"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name},
+                           subjects=[{"kind": "ServiceAccount", "name": local["service_account"], "namespace": ns}])
+        rendered += "".join("---\n" + json.dumps(obj, indent=2) + "\n" for obj in (role, binding))
     if side == "source" and (teams or "lite_site_snapshot_uid" in source):
         api = "rbac.authorization.k8s.io/v1"
         ns = source["namespace"]
-        name = "trial-inspect-team-snapshot"
+        name = prefix + "-inspect-team-snapshot"
         role = resource(api, "Role", ns, name, rules=[{
-            "apiGroups": [""], "resources": ["persistentvolumeclaims"], "resourceNames": [source["workspace_claim"]], "verbs": ["get"],
+            "apiGroups": [""], "resources": ["persistentvolumeclaims"], "resourceNames": [source["workspace_claim"]] + ([source["schedule_workspace_claim"]] if "schedule_workspace_claim" in source else []), "verbs": ["get"],
         }])
         binding = resource(api, "RoleBinding", ns, name,
                            roleRef={"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name},
@@ -471,6 +630,13 @@ def registration_manifests(config, side):
 def placeholders(config, side):
     local = config[side]
     items = []
+    managed = local.get("offsite_endpoint") if side == "source" else local["prepare"].get("recovery_endpoint")
+    if managed:
+        store_secret = local["offsite_secret"] if side == "source" else local["prepare"]["recovery_secret"]
+        secret = resource("v1", "Secret", local["namespace"], store_secret, type="Opaque",
+                          stringData={"config.json": '{"enabled":false}'})
+        secret["metadata"]["annotations"] = {"clawmanager.io/trial-offsite": local["namespace"]}
+        items.append(secret)
     for name in output_secrets(local, side):
         secret = resource("v1", "Secret", local["namespace"], name, type="Opaque")
         secret["metadata"]["annotations"] = {MATERIAL_ANNOTATION: local["namespace"]}
@@ -496,7 +662,10 @@ def bind_profile(config, side, observed):
         container, = pod["containers"]
         security = pod["securityContext"]
         worker_security = container["securityContext"]
-        env = {item["name"]: item.get("value") for item in container["env"]}
+        # The API omits literal empty values on readback. Never treat a reference as an empty literal.
+        if any("valueFrom" in item for item in container["env"]):
+            raise ValueError("unexpected indirect environment value")
+        env = {item["name"]: item.get("value", "") for item in container["env"]}
         volumes = {item["name"]: item for item in pod["volumes"]}
         mounts = {item["mountPath"]: (item["name"], item.get("readOnly", False)) for item in container["volumeMounts"]}
         uid = metadata["uid"]
@@ -527,6 +696,8 @@ def bind_profile(config, side, observed):
                 or metadata["namespace"] != local["namespace"] or metadata["annotations"][REVISION_ANNOTATION] != job["revision"]
                 or not matches(uid, UUID) or metadata.get("deletionTimestamp")):
             raise ValueError("unregistered Job identity")
+        if "node_hostname" in job and pod.get("nodeSelector", {}).get("kubernetes.io/hostname") != job["node_hostname"]:
+            raise ValueError("preparation node selector changed")
         if (pod["serviceAccountName"] != job["service_account"] or pod.get("initContainers")
                 or security.get("runAsNonRoot") is not True or security.get("runAsUser") != job["run_as_user"]
                 or security.get("runAsGroup") != job["run_as_group"] or security.get("fsGroup") != job["volume_group"]
@@ -546,7 +717,11 @@ def bind_profile(config, side, observed):
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise ValueError("observed Job does not match the registered preparation") from exc
     result = {"revision": job["revision"], "side": side, "prepare_job": {"name": job["job_name"], "uid": uid}}
+    if config.get("deferred_target"):
+        result["deferred_target"] = True
     for endpoint in ("source", "target"):
+        if endpoint not in config:
+            continue
         result[endpoint] = {key: value for key, value in config[endpoint].items() if key != "prepare"}
     if "instance_contents" in config:
         result["instance_contents"] = config["instance_contents"]
@@ -607,6 +782,8 @@ def app_materials(config, side, source_workspace=None, artifact_import=False, ta
         "RUNTIME_BACKUP_ID": "", "RUNTIME_DSN_FILE": "", "PREPARE_OWNER_DSN_FILE": "",
     }
     if side == "source":
+        if "offsite_secret" in local and "offsite_endpoint" not in local:
+            settings["OFFSITE_CONFIG_FILE"] = secret("trial-offsite", "offsite", local["offsite_secret"], "config.json")
         mounts.append({"name": "trial-app-archive", "mountPath": APP_MATERIALS + "/archive-write"})
         settings.update(
             SOURCE_UUID=preparation["server_uuid"], WRITE_DIR=APP_MATERIALS + "/archive-write",
@@ -634,6 +811,11 @@ def app_materials(config, side, source_workspace=None, artifact_import=False, ta
                 "claimName": local["workspace_claim"], "readOnly": True,
             }})
             settings["LITE_SITE_SOURCE_ROOT"] = APP_MATERIALS + "/lite-source"
+            if "schedule_workspace_claim" in local:
+                attach("trial-schedule-source", "schedule-source", {"persistentVolumeClaim": {
+                    "claimName": local["schedule_workspace_claim"], "readOnly": True,
+                }})
+                settings["SCHEDULE_WORKSPACE_ROOT"] = APP_MATERIALS + "/schedule-source"
         teams = registered_teams(local)
         if teams:
             volumes.append({"name": "trial-team-source", "persistentVolumeClaim": {
@@ -646,6 +828,8 @@ def app_materials(config, side, source_workspace=None, artifact_import=False, ta
                 mounts.append({"name": "trial-team-source", "mountPath": mount_path,
                                "subPath": f'teams/user-{team["user_id"]}/team-{team["team_id"]}-shared', "readOnly": True})
     else:
+        if "recovery_endpoint" in preparation:
+            settings.update(RECOVERY_ENDPOINT=preparation["recovery_endpoint"], RECOVERY_SECRET=preparation["recovery_secret"])
         settings.update(
             RESTORE_UUID=preparation["server_uuid"], RESTORE_ISOLATED="true",
             RESTORE_NAMESPACE=local["namespace"], RESTORE_STORAGE_CLASS=local["instance_storage_class"],
@@ -667,7 +851,40 @@ def app_materials(config, side, source_workspace=None, artifact_import=False, ta
             attach("trial-skill-hub", "skill-hub", {
                 "persistentVolumeClaim": {"claimName": local["skill_hub_claim"]},
             }, read_only=False)
+        if "gateway_reuse" in preparation:
+            reuse = dict(preparation["gateway_reuse"], target_database=preparation["database"])
+            settings["GATEWAY_REUSE_DSN_FILE"] = secret("trial-app-gateway-reuse", "gateway-reuse",
+                                                        reuse.pop("previous_read_secret"), "dsn")
+            settings["GATEWAY_REUSE"] = json.dumps(reuse, sort_keys=True, separators=(",", ":"))
+    for field, setting, path in (("alert_webhook_secret", "ALERT_WEBHOOK_FILE", "alerts"),
+                                 ("cleanup_secret", "OFFSITE_CLEANUP_CONFIG_FILE", "cleanup")):
+        if field in preparation:
+            settings[setting] = secret("trial-app-" + path, path, preparation[field], "config.json")
     env = [{"name": TRIAL_ENV + name, "value": value} for name, value in settings.items()]
+    if side == "target" and "runtime_pools" in preparation:
+        plan = preparation["runtime_pools"]
+        # Use the same registered service as the restored Agents. A dedicated
+        # recovery namespace may not have a Service named clawmanager-gateway.
+        host = f"{plan['backend_service']}.{local['namespace']}.svc.cluster.local"
+        backend = f"http://{host}:9001"
+        env.extend([
+            {"name": "CLAWMANAGER_CONTROL_UI_ORIGIN", "value": backend},
+            {"name": "CLAWMANAGER_AGENT_CONTROL_BASE_URL", "value": backend},
+            {"name": "CLAWMANAGER_LLM_GATEWAY_BASE_URL", "value": backend + "/api/v1/gateway/llm"},
+        ])
+        # Preserve the standard internal hosts from defaultNoProxyList. Only
+        # the registered manager service may be added, never a DNS suffix.
+        services = ("clawmanager-frontend", "clawmanager-gateway", "clawmanager-egress-proxy")
+        if plan["backend_service"] not in services:
+            hosts = ["localhost", "127.0.0.1", *services]
+            hosts.extend(f"{name}.{local['namespace']}{suffix}" for name in services
+                         for suffix in ("", ".svc", ".svc.cluster.local"))
+            env.append({"name": "CLAWMANAGER_NO_PROXY", "value": ",".join([*hosts, host])})
+        env.extend({"name": name, "value": "false"} for name in ("RUNTIME_ENABLED", "RUNTIME_SCHEDULER_ENABLED"))
+        env.append({"name": TRIAL_ENV + "RUNTIME_POOLS", "value": json.dumps(plan, sort_keys=True, separators=(",", ":"))})
+        for name in ("RUNTIME_AGENT_CONTROL_TOKEN", "RUNTIME_AGENT_REPORT_TOKEN"):
+            env.append({"name": name, "valueFrom": {"secretKeyRef": {
+                "name": plan["agent_secret"], "key": name.lower().replace("_", "-")}}})
     env.append({"name": "SSL_CERT_FILE", "value": ca})
     if side == "target" and registered_teams(config["source"]):
         env.append({"name": "CLAWMANAGER_LEADER_LEASE_NAME", "value": TEAM_RUNTIME_LEASE})
@@ -1073,6 +1290,11 @@ def app_patch(config, side, observed, container_name, artifact_import=False):
                 restricted.add("trial-team-source")
             if "lite_site_snapshot_uid" in local:
                 restricted.add("trial-lite-source")
+            if "schedule_workspace_claim" in local:
+                restricted.add("trial-schedule-source")
+                if any(v.get("persistentVolumeClaim", {}).get("claimName") == local["schedule_workspace_claim"]
+                       and v["name"] != "trial-schedule-source" for v in pod.get("volumes", [])):
+                    raise ValueError("scheduled workspace must use the dedicated read-only mount")
             workspace_names = {item["name"] for item in pod.get("volumes", [])
                                if item.get("persistentVolumeClaim", {}).get("claimName") == local["workspace_claim"]}
             for item in containers + pod.get("initContainers", []):
@@ -1150,7 +1372,8 @@ def app_patch(config, side, observed, container_name, artifact_import=False):
         }
         patch = [{"op": "test", "path": path, "value": value} for path, value in identities.items()]
         security = pod.get("securityContext") or {}
-        if (side == "target" and "lite_site_snapshot_uid" in config["source"] and security.get("fsGroup") is not None
+        if (side == "target" and ("lite_site_snapshot_uid" in config["source"] or "runtime_pools" in local["prepare"])
+                and security.get("fsGroup") is not None
                 and security.get("fsGroupChangePolicy") != "OnRootMismatch"):
             # A remount must preserve restored workspace ownership and modes.
             patch.append({"op": "add", "path": template + "/securityContext/fsGroupChangePolicy",
@@ -1171,17 +1394,400 @@ def app_patch(config, side, observed, container_name, artifact_import=False):
         raise ValueError("invalid observed application Deployment") from exc
 
 
+def source_resource_prefix(deployment):
+    if not dns_name(deployment):
+        raise ValueError("invalid CM deployment name")
+    short_name = deployment.replace(".", "-")[:19].rstrip("-")
+    return f"trial-{short_name}-{hashlib.sha256(deployment.encode()).hexdigest()[:10]}"
+
+
+def discover_source(request, observed, container, get):
+    """Complete the setup file exported by CM using only read-only Kubernetes observations."""
+    require_fields(request, {"kind", "cluster", "namespace", "database", "server_uuid", "migration_catalog_sha256",
+                             "artifact_claim", "owner_dsn_secret", "ca_configmap"},
+                   {"workspace_claim", "schedule_workspace_claim", "offsite_endpoint"}, "source setup")
+    if request["kind"] != "clawmanager.source-setup.v1" or not matches(request["namespace"], LABEL):
+        raise ValueError("invalid source setup")
+    template = load_json(TEMPLATE.with_name("system-backup-trial-source.example.json"))
+    template["migration_catalog_sha256"] = request["migration_catalog_sha256"]
+    source = template["source"]
+    job = source["prepare"]
+    pod = observed["spec"]["template"]["spec"]
+    cm, = [item for item in pod["containers"] if item["name"] == container]
+    if not matches(cm["image"], IMAGE):
+        raise ValueError("upgrade CM to a digest-pinned backup-capable image before registration")
+    source.update(cluster=request["cluster"], namespace=request["namespace"], image=cm["image"],
+                  service_account=pod.get("serviceAccountName"))
+    job.update({key: request[key] for key in ("database", "server_uuid", "owner_dsn_secret", "ca_configmap")})
+    group = pod.get("securityContext", {}).get("fsGroup")
+    if not group:
+        raise ValueError("set the CM pod fsGroup to access preparation credentials and archive storage")
+    job["volume_group"] = group
+    # Different CM Deployments may share a namespace. Never adopt another site's credentials or roles.
+    prefix = source_resource_prefix(observed["metadata"]["name"])
+    job.update(resource_prefix=prefix, job_name=prefix + "-prepare", service_account=prefix + "-preparer",
+               profile_configmap=prefix + "-environment")
+    source.update(key_secret=prefix + "-key", source_read_secret=prefix + "-reader")
+    # A preparation Job sharing RWO claims must follow an explicitly pinned CM.
+    hostname = pod.get("nodeSelector", {}).get("kubernetes.io/hostname")
+    if hostname:
+        job["node_hostname"] = hostname
+    if "offsite_endpoint" in request:
+        source.update(offsite_secret=prefix + "-offsite", offsite_endpoint=request["offsite_endpoint"])
+    for claim, storage, uid in (("artifact_claim", "artifact_storage_class", None),
+                                ("workspace_claim", "workspace_storage_class", "lite_site_snapshot_uid"),
+                                ("schedule_workspace_claim", None, "schedule_workspace_uid")):
+        if claim not in request:
+            for key in (claim, storage, uid):
+                source.pop(key, None)
+            continue
+        if not dns_name(request[claim]):
+            raise ValueError(f"invalid {claim}")
+        pvc = get("pvc/" + request[claim])
+        if pvc["metadata"].get("deletionTimestamp") or pvc["status"].get("phase") != "Bound":
+            raise ValueError(f"{claim} is not bound")
+        source[claim] = request[claim]
+        if storage:
+            source[storage] = pvc["spec"]["storageClassName"]
+        if uid:
+            source[uid] = pvc["metadata"]["uid"]
+    validate(template)
+    return template
+
+
+def recovery_password(confirm=False):
+    import getpass
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            value = getpass.getpass("Recovery passphrase: ")
+            if not value or (confirm and (len(value) < 16 or value != getpass.getpass("Repeat passphrase: "))):
+                raise ValueError("use matching passphrases of at least 16 characters")
+        except (getpass.GetPassWarning, EOFError) as exc:
+            raise ValueError("a private terminal is required") from exc
+    return value.encode("utf-8")
+
+
+def recovery_cipher(password, salt):
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+    except ImportError as exc:
+        raise ValueError("install the Python cryptography package for recovery kits") from exc
+    return AESGCM(Scrypt(salt=salt, length=32, n=2**17, r=8, p=1).derive(password))
+
+
+KIT_HEADER = b"CM-recovery-kit-v1\n"
+
+
+def seal_kit(config, key, password):
+    import os
+    validate(config)
+    if not re.fullmatch(rb"[a-fA-F0-9]{64}", key):
+        raise ValueError("invalid backup key")
+    salt, nonce = os.urandom(16), os.urandom(12)
+    payload = json.dumps({"registration": config, "key": key.decode("ascii")}).encode()
+    return KIT_HEADER + salt + nonce + recovery_cipher(password, salt).encrypt(nonce, payload, KIT_HEADER)
+
+
+def open_kit(raw, password):
+    if not raw.startswith(KIT_HEADER) or not 44 < len(raw) - len(KIT_HEADER) <= 4 << 20:
+        raise ValueError("invalid recovery kit format")
+    data = raw[len(KIT_HEADER):]
+    cipher = recovery_cipher(password, data[:16])
+    from cryptography.exceptions import InvalidTag
+    try:
+        payload = json.loads(cipher.decrypt(data[16:28], data[28:], KIT_HEADER), object_pairs_hook=unique_object)
+    except InvalidTag as exc:
+        raise ValueError("incorrect recovery passphrase or damaged kit") from exc
+    validate(payload["registration"])
+    if not matches(payload["key"], re.compile("[a-fA-F0-9]{64}")):
+        raise ValueError("invalid recovery key")
+    return payload["registration"], payload["key"].encode("ascii")
+
+
+def read_kit(path):
+    with Path(path).open("rb") as f:
+        return open_kit(f.read((4 << 20) + 128), recovery_password())
+
+
+def write_kit(path, config, key):
+    import os
+    password = recovery_password(True)
+    raw = seal_kit(config, key, password)
+    if open_kit(raw, password) != (config, key):
+        raise ValueError("recovery kit self-check failed")
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600), "wb") as out:
+        out.write(raw)
+        out.flush()
+        os.fsync(out.fileno())
+    if Path(path).read_bytes() != raw:
+        raise ValueError("kit readback failed")
+
+
+def source_key(config, context, invoke=subprocess.run):
+    import base64
+    src = config["source"]
+    if not context.strip():
+        raise ValueError("source context required")
+
+    def fetch(resource):
+        result = invoke(["kubectl", "--context=" + context, "--namespace=" + src["namespace"],
+                         "get", resource, "-o", "json"], capture_output=True)
+        if result.returncode:
+            raise ValueError("unable to read source registration or key")
+        return json.loads(result.stdout)
+
+    profile = json.loads(fetch("configmap/" + src["prepare"]["profile_configmap"])["data"]["environment.json"])
+    if (profile.get("side") != "source" or profile.get("deferred_target", False) != config.get("deferred_target", False)
+            or any(profile.get(side, {}) != {k: v for k, v in config.get(side, {}).items() if k != "prepare"}
+                   for side in ("source", "target"))):
+        raise ValueError("source registration has changed")
+    secret = fetch("secret/" + src["key_secret"])
+    if (secret["metadata"].get("deletionTimestamp") or secret["metadata"].get("annotations", {}).get(MATERIAL_ANNOTATION) != src["namespace"]
+            or secret.get("type") != "Opaque" or set(secret.get("data", {})) != {"key"}):
+        raise ValueError("source key is missing or unregistered")
+    key = base64.b64decode(secret["data"]["key"], validate=True)
+    if secret["metadata"]["annotations"].get("clawmanager.io/trial-key-sha256") != hashlib.sha256(key).hexdigest():
+        raise ValueError("source key does not match its preparation marker")
+    return key
+
+
+def discover_target(request, config, observed, container, get):
+    require_fields(request, {"kind", "cluster", "namespace", "database", "server_uuid", "migration_catalog_sha256",
+                             "owner_dsn_secret", "ca_configmap", "artifact_claim", "instance_storage_class", "target_isolation_confirmed"},
+                   {"workspace_claim", "skill_hub_claim", "team_redis_secret", "recovery_endpoint", "runtime_pools", "gateway_reuse"}, "recovery setup")
+    if (request["kind"] != "clawmanager.target-setup.v1" or not config.get("deferred_target") or "target" in config
+            or request["migration_catalog_sha256"] != config["migration_catalog_sha256"]):
+        raise ValueError("new target requires a matching source-only recovery kit and migration catalog")
+    pod = observed["spec"]["template"]["spec"]
+    cm, = [item for item in pod["containers"] if item["name"] == container]
+    prefix = source_resource_prefix(observed["metadata"]["name"])
+    job = {k: request[k] for k in ("database", "server_uuid", "owner_dsn_secret", "ca_configmap")}
+    job.update(revision="recovery-v1", account_host="%", job_name=prefix + "-prepare", service_account=prefix + "-preparer",
+               profile_configmap=prefix + "-environment", run_as_user=65532, run_as_group=65532,
+               volume_group=pod.get("securityContext", {}).get("fsGroup"))
+    hostname = pod.get("nodeSelector", {}).get("kubernetes.io/hostname")
+    if hostname:
+        job["node_hostname"] = hostname
+    if "recovery_endpoint" in request:
+        job.update(recovery_endpoint=request["recovery_endpoint"], recovery_secret=prefix + "-objects")
+    target = {k: request[k] for k in ("cluster", "namespace", "instance_storage_class", "team_redis_secret") if k in request}
+    target.update(image=cm["image"], service_account=pod.get("serviceAccountName"), prepare=job, key_secret=prefix + "-key",
+                  restore_write_secret=prefix + "-writer", restore_read_secret=prefix + "-reader", runtime_secret=prefix + "-runtime")
+    claims = set()
+    for field in ("artifact_claim", "workspace_claim", "skill_hub_claim"):
+        if field not in request:
+            continue
+        claim = request[field]
+        if not dns_name(claim) or claim in claims:
+            raise ValueError("expected distinct recovery claims")
+        claims.add(claim)
+        pvc = get("pvc/" + claim)
+        if pvc["status"].get("phase") != "Bound" or pvc["metadata"].get("deletionTimestamp"):
+            raise ValueError("unavailable recovery volume")
+        target[field] = claim
+        if field != "skill_hub_claim":
+            target[field.replace("_claim", "_storage_class")] = pvc["spec"]["storageClassName"]
+    if "workspace_claim" in target:
+        target["runtime_activation"] = dict(deployment=observed["metadata"]["name"], uid=observed["metadata"]["uid"], container=container)
+    if "runtime_pools" in request:
+        plan = request["runtime_pools"]
+        require_fields(plan, {"agent_secret", "backend_service", "images", "trusted_proxy_cidrs"}, set(), "runtime pools")
+        if "workspace_claim" not in target:
+            raise ValueError("automatic runtime pools require a shared workspace")
+        pvc = get("pvc/" + target["workspace_claim"])
+        job["runtime_pools"] = dict(plan, workspace_uid=pvc["metadata"].get("uid"), volume_name=pvc["spec"].get("volumeName"))
+        target["runtime_activation"]["enable_runtime_pools"] = True
+    if "gateway_reuse" in request:
+        job["gateway_reuse"] = request["gateway_reuse"]
+    result = dict(config, target=target, target_isolation_confirmed=request["target_isolation_confirmed"])
+    validate(result)
+    return result
+
+
+def bootstrap_source(config, args, invoke=subprocess.run):
+    if args.side != "source" or "target" in config or not (config.get("deferred_target") or config.get("kind") == "clawmanager.source-setup.v1"):
+        raise ValueError("bootstrap-source requires a source-only registration")
+    return bootstrap_site(config, args, invoke)
+
+
+def bootstrap_site(config, args, invoke=subprocess.run, kit=None):
+    """First installation only. Never adopt or overwrite existing preparation resources."""
+    side = args.side
+    target = side == "target"
+    setup = config.get("kind") == f"clawmanager.{side}-setup.v1"
+    if target:
+        if not kit or not kit[0].get("deferred_target") or "target" in kit[0]:
+            raise ValueError("a source-only recovery kit is required")
+        if not setup and {k: v for k, v in config.items() if k not in {"target", "target_isolation_confirmed"}} != kit[0]:
+            raise ValueError("registration and recovery kit do not match")
+    if setup and (args.apply or not getattr(args, "registration_out", None)):
+        raise ValueError("review the discovered registration first with --registration-out and without --apply")
+    if not dns_name(args.deployment) or not matches(args.container, LABEL) or not args.context.strip():
+        raise ValueError("supply the kubectl context, Deployment and CM container")
+    namespace = config.get("namespace") if setup else config[side]["namespace"]
+    if not matches(namespace, LABEL) or (target and not namespace.startswith("cm-drill-")):
+        raise ValueError("invalid source namespace")
+    deployment = "deployment/" + args.deployment
+
+    def kube(*command, body=None):
+        result = invoke(["kubectl", "--context=" + args.context, "--namespace=" + namespace, *command],
+                        input=body, capture_output=True, text=True, encoding="utf-8")
+        if result.returncode:
+            # kubectl may include the submitted manifest or existing resource in diagnostics.
+            raise ValueError(f"kubectl {command[0]} {command[1]} failed in {namespace}; inspect resources before retrying")
+        return result.stdout
+
+    def get(resource_name):
+        return json.loads(kube("get", resource_name, "-o", "json"))
+
+    observed = get(deployment)
+    if setup:
+        config = (discover_target(config, kit[0], observed, args.container, get) if target
+                  else discover_source(config, observed, args.container, get))
+    validate(config)
+    local = config[side]
+    job = local["prepare"]
+    if target and (local["service_account"] == "default" or job["job_name"] != source_resource_prefix(args.deployment) + "-prepare"):
+        raise ValueError("dedicated recovery identity and matching CM deployment required")
+    if "resource_prefix" in job and job["resource_prefix"] != source_resource_prefix(args.deployment):
+        raise ValueError("registration belongs to a different CM deployment")
+    hostname = observed["spec"]["template"]["spec"].get("nodeSelector", {}).get("kubernetes.io/hostname")
+    if ("node_hostname" in job or "resource_prefix" in job) and job.get("node_hostname") != hostname:
+        raise ValueError("CM node selector changed since registration")
+    patch = app_patch(config, side, observed, args.container, artifact_import=target)
+    if any(item["name"].startswith("SYSTEM_BACKUP_TRIAL_") and item.get("value")
+           for container in observed["spec"]["template"]["spec"]["containers"] for item in container.get("env", [])):
+        raise ValueError("existing backup configuration detected; use the upgrade procedure")
+    catalog = json.loads(kube("exec", deployment, "-c", args.container, "--",
+                              "/usr/local/bin/system-backup-migrate", "-catalog-only"))
+    if catalog.get("sha256") != config["migration_catalog_sha256"]:
+        raise ValueError("CM migration catalog mismatch")
+    for field, storage, uid in (("artifact_claim", "artifact_storage_class", None),
+                                ("workspace_claim", "workspace_storage_class", "lite_site_snapshot_uid"),
+                                ("schedule_workspace_claim", None, "schedule_workspace_uid")):
+        if field not in local:
+            continue
+        pvc = get("pvc/" + local[field])
+        if (pvc["status"].get("phase") != "Bound" or pvc["metadata"].get("deletionTimestamp")
+                or (local.get(storage) and pvc["spec"].get("storageClassName") != local[storage])
+                or (local.get(uid) and pvc["metadata"]["uid"] != local[uid])):
+            raise ValueError(f"{field} is not bound to the registered volume")
+    if "runtime_pools" in job:
+        plan = job["runtime_pools"]
+        pvc = get("pvc/" + local["workspace_claim"])
+        modes = pvc["spec"].get("accessModes", [])
+        if (pvc["metadata"].get("uid") != plan["workspace_uid"] or pvc["spec"].get("volumeName") != plan["volume_name"]
+                or ("ReadWriteMany" not in modes and not ("ReadWriteOnce" in modes and hostname))):
+            raise ValueError("runtime pool workspace changed or cannot be shared on the selected node")
+        service = get("service/" + plan["backend_service"])
+        selector = service["spec"].get("selector")
+        labels = observed["spec"]["template"].get("metadata", {}).get("labels", {})
+        proxy = service if plan["backend_service"] == "clawmanager-frontend" else get("service/clawmanager-frontend")
+        proxy_selector = proxy["spec"].get("selector")
+        if (not proxy_selector or proxy["metadata"].get("deletionTimestamp")
+                or any(labels.get(key) != value for key, value in proxy_selector.items())):
+            raise ValueError("runtime proxy service does not select this CM")
+        if (not selector or service["metadata"].get("deletionTimestamp") or service["spec"].get("type") == "ExternalName"
+                or any(labels.get(key) != value for key, value in selector.items())
+                or not any(p["port"] == 9001 and p.get("protocol", "TCP") == "TCP" for p in service["spec"].get("ports", []))):
+            raise ValueError("runtime pool backend service does not route to the target CM")
+        # Check the keys without returning any token material to this process.
+        check_keys = ('go-template={{with .data}}{{if and (index . "runtime-agent-control-token") '
+                      '(index . "runtime-agent-report-token") (ne (index . "runtime-agent-control-token") '
+                      '(index . "runtime-agent-report-token"))}}ok{{end}}{{end}}')
+        if kube("get", "secret/" + plan["agent_secret"], "-o", check_keys).strip() != "ok":
+            raise ValueError("target runtime Secret requires separate control and report credentials")
+    kube("get", "secret/" + job["owner_dsn_secret"], "-o", "name")
+    for field in ("alert_webhook_secret", "cleanup_secret"):
+        if field in job:
+            kube("get", "secret/" + job[field], "-o", "name")
+    if "team_redis_secret" in local:
+        kube("get", "secret/" + local["team_redis_secret"], "-o", "name")
+    if "skill_hub_claim" in local:
+        pvc = get("pvc/" + local["skill_hub_claim"])
+        if pvc["status"]["phase"] != "Bound" or pvc["metadata"].get("deletionTimestamp"):
+            raise ValueError("skill volume is not available")
+    if "offsite_secret" in local and "offsite_endpoint" not in local:
+        kube("get", "secret/" + config["source"]["offsite_secret"], "-o", "name")
+    kube("get", "configmap/" + job["ca_configmap"], "-o", "name")
+    if kube("get", "configmap/" + job["profile_configmap"], "--ignore-not-found", "-o", "name").strip():
+        raise ValueError("profile ConfigMap already exists")
+    materials = placeholders(config, side)
+    docs = "---\n" + json.dumps(materials) + "\n---\n" + registration_manifests(config, side)
+    patch_args = ("patch", deployment, "--type=json", "--patch", json.dumps(patch, separators=(",", ":")))
+    kube("create", "-f", "-", "--dry-run=server", "-o", "name", body=docs)
+    kube(*patch_args, "--dry-run=server", "-o", "name")
+    if setup:
+        with Path(args.registration_out).open("x", encoding="utf-8") as registration:
+            json.dump(config, registration, indent=2)
+            registration.write("\n")
+    if args.apply:
+        if target:
+            key, = [item for item in materials["items"] if item["metadata"]["name"] == local["key_secret"]]
+            key["stringData"] = {"key": kit[1].decode("ascii")}
+            docs = "---\n" + json.dumps(materials) + "\n---\n" + registration_manifests(config, side)
+        kube("create", "-f", "-", "-o", "name", body=docs)
+        manifest = bind_profile(config, side, get("job/" + job["job_name"]))
+        kube("create", "-f", "-", "-o", "name", body=json.dumps(manifest))
+        kube(*patch_args, "-o", "name")
+        kube("rollout", "status", deployment, "--timeout=180s")
+        if getattr(args, "prepare", False):
+            name = "job/" + job["job_name"]
+            uid = json.loads(manifest["data"]["environment.json"])["prepare_job"]["uid"]
+            observed_job = get(name)
+            if bind_profile(config, side, observed_job) != manifest:
+                raise ValueError("preparation job changed during CM rollout")
+            changes = [{"op": "test", "path": "/metadata/uid", "value": uid},
+                       {"op": "test", "path": "/metadata/resourceVersion", "value": observed_job["metadata"]["resourceVersion"]},
+                       {"op": "test", "path": "/spec/suspend", "value": True},
+                       {"op": "replace", "path": "/spec/suspend", "value": False}]
+            kube("patch", name, "--type=json", "--patch", json.dumps(changes), "-o", "name")
+            kube("wait", "--for=condition=complete", name, "--timeout=300s")
+            finished = get(name)
+            if finished["metadata"]["uid"] != uid or not finished.get("status", {}).get("succeeded"):
+                raise ValueError("could not confirm the registered preparation job")
+            return {"namespace": namespace, "deployment": args.deployment, "job": job["job_name"],
+                    "state": "preparation_completed"}
+    return {"namespace": namespace, "deployment": args.deployment, "job": job["job_name"],
+            "state": "waiting_for_admin_preparation" if args.apply else "dry_run_passed"}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, help="approved registration JSON with resource references")
     parser.add_argument("--side", required=True, choices=("source", "target"))
     modes = parser.add_subparsers(dest="operation", required=True)
+    bootstrap = modes.add_parser("bootstrap-source", help="check a first source-only deployment, optionally install it")
+    bootstrap.add_argument("--context", required=True)
+    bootstrap.add_argument("--deployment", required=True)
+    bootstrap.add_argument("--container", required=True)
+    bootstrap.add_argument("--registration-out", help="save the discovered, non-secret registration to a new file during dry run")
+    bootstrap.add_argument("--prepare", action="store_true", help="start the pinned preparation job and wait after install")
+    bootstrap.add_argument("--apply", action="store_true", help="create preparation resources and patch the source CM after preflight")
+    recovery = modes.add_parser("bootstrap-target", help="install a new isolated recovery site with an encrypted kit")
+    for option in ("context", "deployment", "container", "kit"):
+        recovery.add_argument("--" + option, required=True)
+    recovery.add_argument("--registration-out")
+    recovery.add_argument("--apply", action="store_true")
+    recovery.add_argument("--prepare", action="store_true")
+    escrow = modes.add_parser("export-kit", help="create a separately held encrypted recovery kit")
+    escrow.add_argument("--context", required=True)
+    escrow.add_argument("--out", required=True)
+    modes.add_parser("verify-kit", help="verify a kit offline, using --config for the kit file")
+    rotate = modes.add_parser("rewrap-kit", help="protect a kit with a new passphrase")
+    rotate.add_argument("--out", required=True)
     modes.add_parser("placeholders", help="render empty named Secrets for first-time creation")
     modes.add_parser("render", help="render the suspended Job and its scoped roles")
     modes.add_parser("hermes-source-script", help="render the immutable ConfigMap for the registered Hermes collector")
     modes.add_parser("hermes-target-script", help="render the immutable ConfigMap for the registered Hermes Pro restorer")
     modes.add_parser("native-history-script", help="render the immutable native history ConfigMap")
     modes.add_parser("instance-content-scripts", help="render the registered instance adapter ConfigMaps")
+    archive = modes.add_parser("reprepare-binding", help="bind an observed archive Job to an admitted Lite target")
+    archive.add_argument("--job", required=True, help="observed suspended archive Job JSON")
+    archive.add_argument("--readiness", required=True, help="current admitted target readiness JSON")
     profile = modes.add_parser("profile", help="bind the ConfigMap to the observed Kubernetes Job")
     profile.add_argument("--job", required=True, help="observed Job JSON path or - for stdin")
     app = modes.add_parser("app-patch", help="render a JSON patch for the observed application Deployment")
@@ -1192,12 +1798,41 @@ def main():
     try:
         if args.config == "-":
             raise ValueError("use a file for the registration configuration")
+        if args.operation in ("verify-kit", "rewrap-kit"):
+            config, key = read_kit(args.config)
+            if args.operation == "rewrap-kit":
+                write_kit(args.out, config, key)
+            print(json.dumps({"verified": True, "namespace": config["source"]["namespace"],
+                              "source_uuid": config["source"]["prepare"]["server_uuid"], "deferred": config.get("deferred_target", False)}))
+            return
         config = load_json(args.config)
-        validate(config)
+        if args.operation == "export-kit":
+            validate(config)
+            if args.side != "source":
+                raise ValueError("export on the source only")
+            write_kit(args.out, config, source_key(config, args.context))
+            print('{"readback_verified":true}')
+            return
+        if args.operation == "bootstrap-target":
+            if args.side != "target" or (args.prepare and not args.apply):
+                raise ValueError("use --side target and only prepare after review")
+            if config.get("kind") != "clawmanager.target-setup.v1":
+                validate(config)
+            print(json.dumps(bootstrap_site(config, args, kit=read_kit(args.kit))))
+            return
+        if not (args.operation == "bootstrap-source" and isinstance(config, dict)
+                and config.get("kind") == "clawmanager.source-setup.v1"):
+            validate(config)
+        if args.operation == "bootstrap-source" and args.prepare and not args.apply:
+            raise ValueError("--prepare requires --apply on the reviewed registration")
+        if config.get("deferred_target") and (args.side == "target") != ("target" in config):
+            raise ValueError("deferred source registration omits target; recovery registration requires an isolated target")
         if args.operation == "render":
             output = registration_manifests(config, args.side)
         else:
-            if args.operation == "placeholders":
+            if args.operation == "bootstrap-source":
+                data = bootstrap_source(config, args)
+            elif args.operation == "placeholders":
                 data = placeholders(config, args.side)
             elif args.operation == "hermes-source-script":
                 data = hermes_source_script(config[args.side])
@@ -1210,12 +1845,14 @@ def main():
                 data = native_history_script(config, args.side)
             elif args.operation == "instance-content-scripts":
                 data = instance_content_scripts(config, args.side)
+            elif args.operation == "reprepare-binding":
+                data = reprepare_binding(config, args.side, load_json(args.job), load_json(args.readiness))
             elif args.operation == "profile":
                 data = bind_profile(config, args.side, load_json(args.job))
             else:
                 data = app_patch(config, args.side, load_json(args.deployment), args.container, args.artifact_import)
             output = json.dumps(data, indent=2) + "\n"
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.exit(2, f"trial registration: {exc}\n")
     sys.stdout.write(output)
 

@@ -134,6 +134,9 @@ func main() {
 	instanceCommandRepo := repository.NewInstanceCommandRepository(database)
 	instanceConfigRevisionRepo := repository.NewInstanceConfigRevisionRepository(database)
 	runtimePodRepo := repository.NewRuntimePodRepository(database)
+	if trialRuntimeBackupID != "" {
+		trial.ConfigureRestoredPoolIdentity(database, runtimePodRepo, cfg.Runtime)
+	}
 	bindingRepo := repository.NewInstanceRuntimeBindingRepository(database)
 	rolloutRepo := repository.NewRuntimeRolloutRepository(database)
 	workspaceFileAuditRepo := repository.NewWorkspaceFileAuditRepository(database)
@@ -746,6 +749,9 @@ func main() {
 	workspaceFileHandler.SetExternalAccessServices(externalAccessService, instanceHandler.InstanceAccessService())
 	ieiSystemHandler.SetWorkspaceFileHandler(workspaceFileHandler)
 	runtimeAgentHandler := handlers.NewRuntimeAgentHandler(cfg.Runtime, runtimePodRepo, bindingRepo, instanceRepo, runtimeEvents, skillService).WithShutdownAudits(shutdownAudits)
+	if strings.TrimSpace(os.Getenv("SYSTEM_BACKUP_TRIAL_RESTORE_ISOLATED")) == "true" && strings.TrimSpace(os.Getenv("SYSTEM_BACKUP_TRIAL_RUNTIME_POOLS")) != "" {
+		runtimeAgentHandler.ConfigureTrialPoolAdmission(trialRuntimeBackupID != "")
+	}
 	if runtimeSecurity != nil {
 		runtimeAgentHandler.SetRuntimeGatewayReportVerifier(runtimeSecurity)
 	}
@@ -1630,10 +1636,16 @@ func main() {
 		}
 	}()
 
+	scheduleCtx, stopSchedule := context.WithCancel(context.Background())
+	if trialRuntimeBackupID == "" {
+		go trial.RunBackupSchedule(scheduleCtx)
+		go trial.RunBackupAlerts(scheduleCtx)
+	}
 	// Wait for interrupt signal
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	sig := <-quit
+	stopSchedule()
 	log.Printf("Received signal %v, shutting down gracefully...", sig)
 
 	// Give active requests up to 10 seconds to finish

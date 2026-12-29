@@ -74,6 +74,7 @@ spec:
     spec:
       serviceAccountName: "${PREPARE_SERVICE_ACCOUNT}"
       restartPolicy: Never
+      nodeSelector: ${PREPARE_NODE_SELECTOR}
       securityContext:
         runAsNonRoot: true
         runAsUser: ${PREPARE_UID}
