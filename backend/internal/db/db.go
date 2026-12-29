@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -60,7 +61,7 @@ func connect(cfg config.DatabaseConfig) (db.Session, error) {
 	// P0 restored databases are data-only drill targets. Every official business
 	// process uses this connection path; none may start consumers, retry Owner
 	// operations, reconcile upgrades, seed data or migrate a restored copy.
-	if regexp.MustCompile(`^cm_restore_[a-f0-9]{32}$`).MatchString(cfg.Database) {
+	if strings.HasPrefix(cfg.Database, "cm_drill_") || regexp.MustCompile(`^cm_(restore|import)_[a-f0-9]{32}$`).MatchString(cfg.Database) {
 		return nil, fmt.Errorf("isolated restore databases cannot run business services")
 	}
 	hostPort := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
@@ -78,19 +79,24 @@ func connect(cfg config.DatabaseConfig) (db.Session, error) {
 
 	var session db.Session
 	var err error
-	if scope := SQLGateScope(); scope != "" {
-		driverConfig, e := mysqldriver.ParseDSN(settings.String())
+	if scope := SQLGateScope(); scope != "" || businessMySQLTLSSelected(cfg) {
+		driverConfig, e := businessMySQLDriverConfig(cfg, settings.String())
 		if e != nil {
-			return nil, fmt.Errorf("invalid gated database configuration")
+			return nil, e
 		}
 		driverConfig.MultiStatements = false
 		connector, e := mysqldriver.NewConnector(driverConfig)
 		if e != nil {
 			return nil, e
 		}
-		pool, e := backupgate.Open(connector, scope)
-		if e != nil {
-			return nil, e
+		var pool *sql.DB
+		if scope != "" {
+			pool, e = backupgate.Open(connector, scope)
+			if e != nil {
+				return nil, e
+			}
+		} else {
+			pool = sql.OpenDB(connector)
 		}
 		session, err = mysql.New(pool)
 		if err != nil {
@@ -135,6 +141,15 @@ func verifyEmbeddedMigrationsApplied(session db.Session) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	return VerifyEmbeddedMigrations(ctx, pool)
+}
+
+// ErrOfflineMigration means at least one embedded SQL migration is absent.
+var ErrOfflineMigration = errors.New("gated application requires offline migration")
+
+// VerifyEmbeddedMigrations is shared by the restore preflight and runtime
+// admission. The caller verifies the database identity and supplies a reader.
+func VerifyEmbeddedMigrations(ctx context.Context, pool *sql.DB) error {
 	rows, e := pool.QueryContext(ctx, "SELECT filename FROM schema_migrations")
 	if e != nil {
 		return e
@@ -153,13 +168,17 @@ func verifyEmbeddedMigrationsApplied(session db.Session) error {
 	if e != nil {
 		return e
 	}
+	return verifyMigrationNames(applied)
+}
+
+func verifyMigrationNames(applied map[string]bool) error {
 	entries, e := embeddedMigrations.ReadDir("migrations")
 	if e != nil {
 		return e
 	}
 	for _, entry := range entries {
 		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".sql") && !applied[entry.Name()] {
-			return fmt.Errorf("gated application requires offline migration: %s", entry.Name())
+			return fmt.Errorf("%w: %s", ErrOfflineMigration, entry.Name())
 		}
 	}
 	return nil

@@ -876,7 +876,7 @@ func (s *openClawConfigService) EnsureSnapshotSecret(ctx context.Context, userID
 	if err := s.secretService.UpsertSecret(ctx, userID, *secretName, envValues, map[string]string{
 		"app":           "clawreef",
 		"instance-id":   fmt.Sprintf("%d", instance.ID),
-		"instance-name": instance.Name,
+		"instance-name": k8s.InstanceNameLabelValue(instance.Name),
 		"user-id":       fmt.Sprintf("%d", userID),
 		"managed-by":    "clawreef",
 		"resource-type": "openclaw-bootstrap",

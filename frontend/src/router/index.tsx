@@ -1,6 +1,6 @@
 import React, { lazy, Suspense } from 'react';
 import NorthboundPortalTheme from '../components/NorthboundPortalTheme';
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate, useSearchParams } from 'react-router-dom';
 import { AuthProvider, useAuth } from '../contexts/AuthContext';
 import { useI18n } from '../contexts/I18nContext';
 
@@ -25,7 +25,7 @@ const AdminSecurityScannerConfigPage = lazy(() => import('../pages/admin/securit
 const RiskRulesPage = lazy(() => import('../pages/admin/RiskRulesPage'));
 const ModelManagementPage = lazy(() => import('../pages/admin/ModelManagementPage'));
 const SystemSettingsPage = lazy(() => import('../pages/admin/SystemSettingsPage'));
-const BackupsPage = lazy(() => import('../pages/admin/backups/TeamDataBackupsPage'));
+const BackupsPage = lazy(() => import('../pages/admin/backups/BackupTrialPage'));
 const NorthboundSettingsPage = lazy(() => import('../pages/admin/NorthboundSettingsPage'));
 const RuntimePodsPage = lazy(() => import('../pages/admin/RuntimePodsPage'));
 const UserSettingsPage = lazy(() => import('../pages/settings/UserSettingsPage'));
@@ -56,6 +56,7 @@ const CollaborationQuotaPage = lazy(() => import('../pages/admin/protection/scen
 const InstanceWorkspaceEntry = lazy(() => import('../pages/instances/InstanceWorkspaceEntry'));
 const CreateInstancePage = lazy(() => import('../pages/instances/CreateInstancePage'));
 const InstanceDetailPage = lazy(() => import('../pages/instances/InstanceDetailPage'));
+const TrialRestoreResultPage = lazy(() => import('../pages/instances/TrialRestoreResultPage'));
 const InstancePortalPage = lazy(() => import('../pages/instances/InstancePortalPage'));
 const SharedInstancePage = lazy(() => import('../pages/instances/SharedInstancePage'));
 const IEISystemListInstancesPage = lazy(() => import('../pages/instances/IEISystemListInstancesPage'));
@@ -77,7 +78,7 @@ function RouteLoading() {
 }
 
 // Protected Route Component
-const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+const ProtectedRoute: React.FC<{ children: React.ReactNode; loginPath?: string }> = ({ children, loginPath = '/login' }) => {
   const { isAuthenticated, isLoading } = useAuth();
 
   if (isLoading) {
@@ -85,7 +86,7 @@ const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) =
   }
 
   if (!isAuthenticated) {
-    return <Navigate to="/login" replace />;
+    return <Navigate to={loginPath} replace />;
   }
 
   return <>{children}</>;
@@ -113,12 +114,14 @@ const AdminRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
 // Public Route Component (redirects to dashboard if already authenticated)
 const PublicRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { isAuthenticated, isLoading, user } = useAuth();
+  const [params] = useSearchParams();
 
   if (isLoading) {
     return <RouteLoading />;
   }
 
   if (isAuthenticated) {
+    if (params.get('restored') === '1') return <Navigate to="/restore-results" replace />;
     // Redirect admin to admin dashboard, users to user dashboard
     if (user?.role === 'admin') {
       return <Navigate to="/admin" replace />;
@@ -183,6 +186,7 @@ function AppRoutes() {
       />
 
       {/* Instance Routes */}
+      <Route path="/restore-results" element={<ProtectedRoute loginPath="/login?restored=1"><TrialRestoreResultPage /></ProtectedRoute>} />
       <Route
         path="/instances"
         element={
@@ -273,8 +277,9 @@ function AppRoutes() {
       />
 
       {/* Admin Routes */}
-      <Route path="/admin/backups" element={<AdminRoute><BackupsPage /></AdminRoute>} />
-      <Route path="/admin/backups/:id" element={<AdminRoute><BackupsPage /></AdminRoute>} />
+      <Route path="/admin/backups" element={<AdminRoute><Navigate to="/admin/backups/records" replace /></AdminRoute>} />
+      <Route path="/admin/backups/records" element={<AdminRoute><BackupsPage /></AdminRoute>} />
+      <Route path="/admin/backups/:id" element={<AdminRoute><Navigate to="/admin/backups/records" replace /></AdminRoute>} />
       <Route
         path="/admin"
         element={

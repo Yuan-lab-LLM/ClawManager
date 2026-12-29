@@ -631,6 +631,13 @@ func (s *service) streamPreparedChatCompletions(ctx context.Context, prepared *p
 		callErr := s.streamDeployment(callCtx, prepared, trackedWriter, hasFallback)
 		accessCause := context.Cause(callCtx)
 		stopGuard()
+		// A client may close immediately after the terminal SSE frame, while
+		// recordSuccess is still persisting usage. Only the completed, flushed
+		// stream wins that race. Keep access revocations and write errors fatal.
+		if callErr == nil && prepared.attemptSucceeded && trackedWriter.wroteBody &&
+			accessCause == context.Canceled && context.Cause(ctx) == context.Canceled {
+			accessCause = nil
+		}
 		s.finishDeploymentAttempt(prepared, candidate, lease, time.Since(attemptStartedAt), prepared.attemptSucceeded && accessCause == nil, prepared.attemptDispatched && accessCause == nil && shouldPenalizeDeployment(ctx, prepared.attemptStatusCode, callErr, prepared.attemptFailureResponse))
 		if accessCause != nil {
 			s.finalizeFailedAttemptAccounting(prepared)
@@ -865,7 +872,7 @@ func (s *service) prepareChatRequest(ctx context.Context, userID int, req ChatCo
 		logPersistenceError("record gateway.request.received", prepared.traceID, err)
 	}
 
-	riskAnalysis := s.riskDetector.AnalyzeText(flattenMessages(prepared.req.Messages))
+	riskAnalysis := analyzeRequestRisk(s.riskDetector, prepared.req)
 	if riskAnalysis.IsSensitive {
 		if err := s.auditEventService.RecordEvent(&models.AuditEvent{
 			TraceID:      prepared.traceID,
@@ -1032,8 +1039,11 @@ func (s *service) prepareChatRequest(ctx context.Context, userID int, req ChatCo
 			}
 		}
 	}
-	if repository.ObservabilityEnabled() && len(prepared.deploymentCandidates) > 3 {
-		return prepared, errors.New("durable request supports at most three deployment attempts")
+	if repository.ObservabilityEnabled() {
+		// The journal bounds dispatch attempts, not the size of the catalog.
+		// Apply the limit after permission, transport and health ordering, and
+		// before reserving a budget for the attempts that can actually run.
+		prepared.deploymentCandidates = durableDeploymentCandidates(prepared.deploymentCandidates)
 	}
 	if routing != nil {
 		s.recordRoutingDecision(prepared, routing)
@@ -2489,6 +2499,11 @@ func (s *service) deploymentCandidates(selected *models.LLMModel) []*models.LLMM
 	return candidates
 }
 
+func durableDeploymentCandidates(ordered []*models.LLMModel) []*models.LLMModel {
+	const maxAttempts = 3
+	return ordered[:min(len(ordered), maxAttempts)]
+}
+
 func prioritizeSelectedDeployment(candidates []*models.LLMModel, selected *models.LLMModel) []*models.LLMModel {
 	if selected == nil || len(candidates) < 2 {
 		return candidates
@@ -2894,6 +2909,19 @@ func estimateTokens(text string) int {
 func EstimateRequestTokens(req ChatCompletionRequest) int {
 	input, output := routingTokenEstimate(req)
 	return input + output
+}
+
+func analyzeRequestRisk(detector services.RiskDetectionService, req ChatCompletionRequest) services.RiskAnalysis {
+	text := flattenMessages(req.Messages)
+	// ManagedAgentType comes from gateway authentication, never the request body.
+	if req.ManagedAgentType != nil && req.InstanceID != nil && *req.InstanceID > 0 &&
+		len(req.Messages) > 0 && req.Messages[0].Role == "system" {
+		content := strings.TrimSpace(flattenMessageContent(req.Messages[0].Content))
+		if content != "" {
+			return services.AnalyzeManagedPrompt(detector, text, *req.ManagedAgentType, "system: "+content)
+		}
+	}
+	return detector.AnalyzeText(text)
 }
 
 func flattenMessages(messages []ChatMessage) string {

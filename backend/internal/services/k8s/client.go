@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"clawreef/internal/config"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -354,6 +355,13 @@ func (c *Client) GetCodexBootstrapSecretName(instanceID int, instanceName string
 // GetNetworkPolicyName returns the default network policy name for an instance.
 func (c *Client) GetNetworkPolicyName(instanceID int, instanceName string) string {
 	return sanitizeK8sName(fmt.Sprintf("clawreef-%d-%s-netpol", instanceID, instanceName))
+}
+
+func InstanceNameLabelValue(name string) string {
+	if len(validation.IsValidLabelValue(name)) == 0 {
+		return name
+	}
+	return sanitizeK8sName(name)
 }
 
 func sanitizeK8sName(name string) string {

@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../../contexts/AuthContext';
 import { useI18n } from '../../contexts/I18nContext';
 import LanguageSwitcher from '../../components/LanguageSwitcher';
@@ -11,6 +11,7 @@ const LoginPage: React.FC = () => {
   const { login, isLoading, error, clearError } = useAuth();
   const { t } = useI18n();
   const navigate = useNavigate();
+  const [query] = useSearchParams();
   const formRef = useRef<HTMLFormElement | null>(null);
   const displayError = error ? localizeAuthError(error, t) : null;
 
@@ -20,7 +21,11 @@ const LoginPage: React.FC = () => {
     
     try {
       await login(username, password);
-      navigate('/dashboard');
+      if (query.get('restored') === '1') {
+        navigate('/restore-results', { replace: true });
+      } else {
+        navigate('/dashboard');
+      }
     } catch (err) {
       // Error is handled by auth context
     }

@@ -68,6 +68,7 @@ function HermesDesktopFrame({
   workspaceVisible,
   onWorkspaceVisibilityChange,
   onOpenWorkbenchPreview,
+  restoredSessionId,
   unavailableContent,
   capabilityRefreshing,
 }: InstanceServiceFrameProps & { unavailableContent?: ReactNode; capabilityRefreshing: boolean }) {
@@ -82,7 +83,8 @@ function HermesDesktopFrame({
     setWasEnabled(enabled);
     if (!enabled) setState(null);
   }
-  const launchKey = `${userId ?? "shared"}-${instanceId}-${reloadToken}-${revision}`;
+  const restoredRoute = restoredSessionId ? hermesSessionRoute(`#/${encodeURIComponent(restoredSessionId)}`) : null;
+  const launchKey = `${userId ?? "shared"}-${instanceId}-${reloadToken}-${revision}-${restoredRoute ?? ""}`;
   const current = state?.key === launchKey ? state : null;
   const src = current?.src ?? null;
 
@@ -124,7 +126,7 @@ function HermesDesktopFrame({
         }
         expiresAt = Date.parse(response.expires_at!);
         if (!renew) {
-          let route = readHermesSessionRoute(window.localStorage, userId, instanceId);
+          let route = restoredRoute ?? readHermesSessionRoute(window.localStorage, userId, instanceId);
           if (route === null) {
             try {
               const recent = await hermesDesktopService.recentSession(instanceId, controller.signal);
@@ -156,7 +158,7 @@ function HermesDesktopFrame({
       window.removeEventListener("focus", renewOnFocus);
       document.removeEventListener("visibilitychange", renewOnFocus);
     };
-  }, [enabled, instanceId, launchKey, userId]);
+  }, [enabled, instanceId, launchKey, restoredRoute, userId]);
 
   useEffect(() => {
     if (!src) return;

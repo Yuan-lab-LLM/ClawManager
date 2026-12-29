@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { AlertCircle, Info } from 'lucide-react';
 import AdminLayout from '../../components/AdminLayout';
+import BackupAlerts from './backups/BackupAlerts';
 import { useI18n } from '../../contexts/I18nContext';
 import { useAuth } from '../../contexts/AuthContext';
 import api from '../../services/api';
@@ -67,18 +68,13 @@ function Overview({ userID }: { userID: number }) {
         )
       ).data.data,
   });
-  useEffect(() => {
-    if (resources.data)
-      setSamples((previous) =>
-        appendSample(
-          previous,
-          resourceSample(
-            resources.data,
-            new Date(resources.dataUpdatedAt).toISOString(),
-          ),
-        ),
-      );
-  }, [resources.data, resources.dataUpdatedAt]);
+  // Record one point per successful resource fetch, even when the values
+  // are unchanged. Other dashboard updates must not append another sample.
+  const sampleTime = new Date(resources.dataUpdatedAt).toISOString();
+  if (resources.data && samples.at(-1)?.at !== sampleTime) {
+    const next = appendSample(samples, resourceSample(resources.data, sampleTime));
+    if (next !== samples) setSamples(next);
+  }
   const data = overview.data,
     cluster = resources.data,
     types = data?.types ?? [],
@@ -174,6 +170,7 @@ function Overview({ userID }: { userID: number }) {
   const typeName = (key: string) => formatInstanceType(key);
   return (
     <AdminLayout title={t('admin.dashboardTitle')} fullHeight>
+      <BackupAlerts userID={userID} />
       <div
         className="ao-dashboard"
         data-error={error || undefined}

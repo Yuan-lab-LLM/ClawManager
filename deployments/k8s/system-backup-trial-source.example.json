@@ -1,0 +1,33 @@
+{
+  "migration_catalog_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "deferred_target": true,
+  "source": {
+    "cluster": "site-a",
+    "namespace": "cm-drill-source",
+    "image": "registry.example/clawmanager@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "service_account": "trial-source-api",
+    "artifact_claim": "trial-export",
+    "artifact_storage_class": "isolated",
+    "key_secret": "trial-key",
+    "source_read_secret": "trial-source-reader",
+    "prepare": {
+      "revision": "trial-v1",
+      "job_name": "prepare-trial-v1",
+      "service_account": "trial-source-preparer",
+      "profile_configmap": "trial-environment",
+      "database": "clawmanager",
+      "server_uuid": "11111111-2222-4333-8444-555555555555",
+      "account_host": "%",
+      "owner_dsn_secret": "source-mysql-owner",
+      "ca_configmap": "trial-mysql-ca",
+      "run_as_user": 65532,
+      "run_as_group": 65532,
+      "volume_group": 65532
+    },
+    "workspace_claim": "manual-snapshot",
+    "workspace_storage_class": "isolated",
+    "lite_site_snapshot_uid": "33333333-3333-4333-8333-333333333333",
+    "schedule_workspace_claim": "live-workspaces",
+    "schedule_workspace_uid": "44444444-4444-4444-8444-444444444444"
+  }
+}

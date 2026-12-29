@@ -1,0 +1,2 @@
+ALTER TABLE trial_backup_retention
+  ADD COLUMN keep_days SMALLINT UNSIGNED NOT NULL DEFAULT 0;

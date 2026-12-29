@@ -15,6 +15,16 @@ import (
 	"clawreef/internal/services"
 )
 
+func TestDurableDeploymentCandidatesKeepRankedAttempts(t *testing.T) {
+	ordered := []*models.LLMModel{{ID: 9}, {ID: 3}, {ID: 4}, {ID: 2}, {ID: 1}, {ID: 7}, {ID: 8}}
+	for n := 0; n <= len(ordered); n++ {
+		got := durableDeploymentCandidates(ordered[:n])
+		if !slices.Equal(got, ordered[:min(3, n)]) {
+			t.Fatalf("unexpected failover order for %d candidates: %v", n, got)
+		}
+	}
+}
+
 func TestGenerationLimitsMatchAccountingAndWire(t *testing.T) {
 	for _, tc := range []struct {
 		name, fields string

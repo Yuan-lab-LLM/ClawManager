@@ -46,7 +46,7 @@ func (s *NetworkPolicyService) EnsureDefaultPolicy(ctx context.Context, userID, 
 			Labels: map[string]string{
 				"app":           "clawreef",
 				"instance-id":   instanceLabel,
-				"instance-name": instanceName,
+				"instance-name": InstanceNameLabelValue(instanceName),
 				"user-id":       fmt.Sprintf("%d", userID),
 				"managed-by":    "clawreef",
 				"policy-role":   "instance-default-egress",

@@ -28,6 +28,8 @@ type runtimeEventPublisher interface {
 }
 
 type RuntimeAgentHandler struct {
+	waitForRestore bool
+	restoredPool   bool
 	reportVerifier RuntimeGatewayReportVerifier
 	shutdownAudits repository.RuntimeShutdownAuditRepository
 	cfg            config.RuntimePoolConfig
@@ -40,6 +42,7 @@ type RuntimeAgentHandler struct {
 
 type runtimeAgentPodIdentity struct {
 	PodID     int64  `json:"pod_id"`
+	PodUID    string `json:"pod_uid,omitempty"`
 	Namespace string `json:"namespace"`
 	PodName   string `json:"pod_name"`
 }
@@ -121,13 +124,36 @@ func NewRuntimeAgentHandler(cfg config.RuntimePoolConfig, podRepo repository.Run
 	}
 }
 
-func (h *RuntimeAgentHandler) Register(c *gin.Context) {
+// ConfigureTrialPoolAdmission is called at startup for isolated restore targets.
+// Agents retry registration until the first success, then retain that database's ID.
+func (h *RuntimeAgentHandler) ConfigureTrialPoolAdmission(active bool) {
+	h.waitForRestore = !active
+	h.restoredPool = active
+}
+
+func (h *RuntimeAgentHandler) requirePoolReport(c *gin.Context) bool {
 	if !h.requireAgentToken(c) {
+		return false
+	}
+	if h.waitForRestore {
+		c.Header("Retry-After", "5")
+		utils.Error(c, http.StatusServiceUnavailable, "restored runtime is not active; retry after activation")
+		return false
+	}
+	return true
+}
+
+func (h *RuntimeAgentHandler) Register(c *gin.Context) {
+	if !h.requirePoolReport(c) {
 		return
 	}
 	var req runtimeAgentRegisterRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		utils.ValidationError(c, err)
+		return
+	}
+	if h.restoredPool && strings.TrimSpace(req.Namespace) != h.cfg.Namespace {
+		utils.Error(c, http.StatusConflict, "runtime pod namespace does not match restore target")
 		return
 	}
 	req.Capabilities = normalizeRuntimeCapabilities(req.Capabilities)
@@ -224,7 +250,7 @@ func (h *RuntimeAgentHandler) Register(c *gin.Context) {
 }
 
 func (h *RuntimeAgentHandler) Heartbeat(c *gin.Context) {
-	if !h.requireAgentToken(c) {
+	if !h.requirePoolReport(c) {
 		return
 	}
 	var req runtimeAgentHeartbeatRequest
@@ -232,17 +258,12 @@ func (h *RuntimeAgentHandler) Heartbeat(c *gin.Context) {
 		utils.ValidationError(c, err)
 		return
 	}
-	podID, ok := h.resolvePodID(c, req.runtimeAgentPodIdentity)
+	podID, pod, ok := h.resolvePod(c, req.runtimeAgentPodIdentity, true)
 	if !ok {
 		return
 	}
 	lastSeen := time.Now().UTC()
 	capacity := runtimePodCapacityFromReport(0, h.cfg.MaxGatewaysPerPod)
-	pod, err := h.podRepo.GetByID(c.Request.Context(), podID)
-	if err != nil {
-		utils.HandleError(c, err)
-		return
-	}
 	if pod == nil && h.cfg.ContainerSlots > 0 {
 		utils.Error(c, http.StatusNotFound, "runtime pod must register before heartbeats")
 		return
@@ -279,7 +300,7 @@ func (h *RuntimeAgentHandler) Heartbeat(c *gin.Context) {
 }
 
 func (h *RuntimeAgentHandler) ReportMetrics(c *gin.Context) {
-	if !h.requireAgentToken(c) {
+	if !h.requirePoolReport(c) {
 		return
 	}
 	var req runtimeAgentMetricsRequest
@@ -287,7 +308,7 @@ func (h *RuntimeAgentHandler) ReportMetrics(c *gin.Context) {
 		utils.ValidationError(c, err)
 		return
 	}
-	podID, ok := h.resolvePodID(c, req.runtimeAgentPodIdentity)
+	podID, _, ok := h.resolvePod(c, req.runtimeAgentPodIdentity, false)
 	if !ok {
 		return
 	}
@@ -332,7 +353,7 @@ func (h *RuntimeAgentHandler) ReportMetrics(c *gin.Context) {
 }
 
 func (h *RuntimeAgentHandler) ReportGateways(c *gin.Context) {
-	if !h.requireAgentToken(c) {
+	if !h.requirePoolReport(c) {
 		return
 	}
 	var req runtimeAgentGatewaysRequest
@@ -340,7 +361,7 @@ func (h *RuntimeAgentHandler) ReportGateways(c *gin.Context) {
 		utils.ValidationError(c, err)
 		return
 	}
-	podID, ok := h.resolvePodID(c, req.runtimeAgentPodIdentity)
+	podID, _, ok := h.resolvePod(c, req.runtimeAgentPodIdentity, false)
 	if !ok {
 		return
 	}
@@ -599,7 +620,7 @@ func (h *RuntimeAgentHandler) syncInstanceRuntimeState(ctx context.Context, podI
 }
 
 func (h *RuntimeAgentHandler) ReportSkills(c *gin.Context) {
-	if !h.requireAgentToken(c) {
+	if !h.requirePoolReport(c) {
 		return
 	}
 	var payload map[string]any
@@ -629,26 +650,40 @@ func (h *RuntimeAgentHandler) requireAgentToken(c *gin.Context) bool {
 	return true
 }
 
-func (h *RuntimeAgentHandler) resolvePodID(c *gin.Context, identity runtimeAgentPodIdentity) (int64, bool) {
-	if identity.PodID > 0 {
-		return identity.PodID, true
+func (h *RuntimeAgentHandler) resolvePod(c *gin.Context, identity runtimeAgentPodIdentity, loadPod bool) (int64, *models.RuntimePod, bool) {
+	if identity.PodID > 0 && !loadPod && !h.restoredPool {
+		return identity.PodID, nil, true
 	}
 	namespace := strings.TrimSpace(identity.Namespace)
 	podName := strings.TrimSpace(identity.PodName)
-	if namespace == "" || podName == "" {
+	var pod *models.RuntimePod
+	var err error
+	if identity.PodID > 0 {
+		pod, err = h.podRepo.GetByID(c.Request.Context(), identity.PodID)
+	} else if namespace == "" || podName == "" {
 		utils.Error(c, http.StatusBadRequest, "pod_id or namespace and pod_name are required")
-		return 0, false
+		return 0, nil, false
+	} else {
+		pod, err = h.podRepo.GetByNamespaceName(c.Request.Context(), namespace, podName)
 	}
-	pod, err := h.podRepo.GetByNamespaceName(c.Request.Context(), namespace, podName)
 	if err != nil {
 		utils.HandleError(c, err)
-		return 0, false
+		return 0, nil, false
 	}
 	if pod == nil {
+		if identity.PodID > 0 && !h.restoredPool {
+			return identity.PodID, nil, true
+		}
 		utils.Error(c, http.StatusNotFound, "runtime pod not found")
-		return 0, false
+		return 0, nil, false
 	}
-	return pod.ID, true
+	// A numeric ID may have been assigned to a different pool before rotation.
+	if h.restoredPool && (namespace != h.cfg.Namespace || namespace != pod.Namespace || podName != pod.PodName ||
+		(identity.PodUID != "" && (pod.PodUID == nil || *pod.PodUID != identity.PodUID))) {
+		utils.Error(c, http.StatusConflict, "runtime pod identity changed; register again")
+		return 0, nil, false
+	}
+	return pod.ID, pod, true
 }
 
 func (h *RuntimeAgentHandler) publish(ctx context.Context, eventType string, payload any) {

@@ -27,14 +27,14 @@ function loadEdge(env = { INSTANCE_ACCESS_TOKEN_SECRET: key }) {
   return context.edge
 }
 
-function token(overrides = {}) {
+function token(overrides = {}, secret = key) {
   const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url')
   const payload = Buffer.from(JSON.stringify({
     token_type: 'instance_access', instance_id: 42, instance_type: 'openclaw', upstream: 'runtime-42.test:8443',
     exp: Math.floor(Date.now() / 1000) + 600, ...overrides,
   })).toString('base64url')
   const input = `${header}.${payload}`
-  return `${input}.${crypto.createHmac('sha256', key).update(input).digest('base64url')}`
+  return `${input}.${crypto.createHmac('sha256', secret).update(input).digest('base64url')}`
 }
 
 function request({ cookie = '', query = '', id = '42', variables = {}, args } = {}) {
@@ -67,6 +67,24 @@ test('A refreshed query JWT still rotates an expired legacy cookie', () => {
   assert.equal(loadEdge().resolveTarget(request({
     cookie: `instance_access_42=${token({ exp: 1 })}`, query: `token=${fresh}`,
   })), 'https://fresh-runtime.test:8443')
+})
+
+test('An activated backup uses the same desktop signer at nginx and the backend', () => {
+  const backup = 'a'.repeat(32)
+  const activation = 'b'.repeat(64)
+  const env = {
+    JWT_SECRET: key,
+    SYSTEM_BACKUP_TRIAL_RUNTIME_BACKUP_ID: backup,
+    SYSTEM_BACKUP_TRIAL_RUNTIME_ACTIVATION_SHA256: activation,
+  }
+  for (const setting of Object.keys(env)) assert(nginx.includes(`env ${setting};`))
+  const activated = crypto.createHmac('sha256', key)
+    .update(`clawmanager.trial-runtime-jwt.v1:${backup}:${activation}`).digest('hex')
+  const edge = loadEdge(env)
+  assert.equal(edge.resolveTarget(request({ cookie: `instance_access_42=${token({ upstream: '' }, activated)}` })), fallback)
+  assert.equal(edge.resolveTarget(request({ query: `token=${token()}` })), 'deny')
+  const explicit = loadEdge({ ...env, INSTANCE_ACCESS_TOKEN_SECRET: key })
+  assert.equal(explicit.resolveTarget(request({ query: `token=${token({ upstream: '' })}` })), fallback)
 })
 
 test('Runtime type does not override a verified direct-proxy upstream', () => {

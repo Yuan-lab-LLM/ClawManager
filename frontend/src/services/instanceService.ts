@@ -154,8 +154,8 @@ export const instanceService = {
   },
 
   // Get instance status
-  getInstanceStatus: async (id: number): Promise<InstanceStatus> => {
-    const response = await api.get(`/instances/${id}/status`);
+  getInstanceStatus: async (id: number, signal?: AbortSignal): Promise<InstanceStatus> => {
+    const response = await api.get(`/instances/${id}/status`, { signal });
     return response.data.data.instance_status;
   },
 
