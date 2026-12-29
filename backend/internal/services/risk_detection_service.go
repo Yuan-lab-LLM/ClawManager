@@ -46,6 +46,20 @@ func NewRiskDetectionService(repo repository.RiskRuleRepository) RiskDetectionSe
 }
 
 func (s *riskDetectionService) AnalyzeText(text string) RiskAnalysis {
+	return s.analyze(text, managedPrompt{})
+}
+
+// AnalyzeManagedPrompt keeps the full conversation intact for custom detectors
+// and rules. Only the leading system content can contain runtime boilerplate.
+func AnalyzeManagedPrompt(detector RiskDetectionService, text, agent, prefix string) RiskAnalysis {
+	s, ok := detector.(*riskDetectionService)
+	if !ok || !strings.HasPrefix(prefix, "system: ") || !strings.HasPrefix(text, prefix) {
+		return detector.AnalyzeText(text)
+	}
+	return s.analyze(text, managedPrompt{agent: agent, prefix: prefix})
+}
+
+func (s *riskDetectionService) analyze(text string, prompt managedPrompt) RiskAnalysis {
 	normalized := strings.TrimSpace(text)
 	if normalized == "" {
 		return RiskAnalysis{
@@ -65,13 +79,17 @@ func (s *riskDetectionService) AnalyzeText(text string) RiskAnalysis {
 	}
 
 	compiled := compileRiskRules(rules)
-	return analyzeWithCompiledRules(normalized, compiled)
+	return prompt.scan(normalized, compiled)
 }
 
 func analyzeWithCompiledRules(normalized string, compiled []compiledRiskRule) RiskAnalysis {
+	return managedPrompt{}.scan(normalized, compiled)
+}
+
+func (prompt managedPrompt) scan(normalized string, compiled []compiledRiskRule) RiskAnalysis {
 	hits := []RiskMatch{}
 	for _, item := range compiled {
-		if item.pattern == nil || !item.pattern.MatchString(normalized) {
+		if item.pattern == nil || !item.pattern.MatchString(normalized) || prompt.onlyBoilerplate(normalized, item) {
 			continue
 		}
 		summary := strings.TrimSpace(derefString(item.rule.Description))

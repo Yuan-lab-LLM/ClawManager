@@ -1,6 +1,7 @@
 package aigateway
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -85,6 +86,49 @@ func TestReasoningStreamAliasFillsEmptyStandardField(t *testing.T) {
 		if got := normalizeOpenAIReasoningDelta(line); !strings.Contains(got, `"reasoning_content":"progress"`) {
 			t.Fatal(got)
 		}
+	}
+}
+
+func TestStreamClientCloseAfterTerminalFrame(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+	audit := &stubAuditEventService{}
+	gateway := routingGateway(nil, audit)
+	gateway.streamHTTPClient = upstream.Client()
+	gateway.costRecordService = &routingCostService{}
+	out := httptest.NewRecorder()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finalized := 0
+	prepared := &preparedChatRequest{
+		traceID: "completed", requestID: "completed",
+		req: ChatCompletionRequest{Model: "auto", Messages: []ChatMessage{{Role: "user", Content: "hello"}}, Stream: true, UsageFinalizer: func(int) error {
+			if !out.Flushed || !strings.HasSuffix(out.Body.String(), "data: [DONE]\n\n") {
+				t.Fatal("stream not delivered")
+			}
+			finalized++
+			cancel()
+			return nil
+		}},
+		deploymentCandidates: []*models.LLMModel{{ID: 1, ProviderType: models.ProviderTypeOpenAICompatible, ProviderModelName: "primary", BaseURL: upstream.URL}},
+	}
+	if err := gateway.streamPreparedChatCompletions(ctx, prepared, out); err != nil {
+		t.Fatal(err)
+	}
+	completed := 0
+	for _, event := range audit.events {
+		switch event.EventType {
+		case "gateway.request.completed":
+			completed++
+		case "gateway.request.stream_failed":
+			t.Fatal("completed stream recorded as failed")
+		}
+	}
+	if completed != 1 || finalized != 1 {
+		t.Fatalf("completed=%d finalized=%d", completed, finalized)
 	}
 }
 

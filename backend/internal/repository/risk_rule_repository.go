@@ -25,9 +25,18 @@ type riskRuleRepository struct {
 func NewRiskRuleRepository(sess db.Session) RiskRuleRepository {
 	repo := &riskRuleRepository{sess: sess}
 	repo.normalizeDeprecatedActions()
-	repo.normalizeDefaultRuleActions()
 	repo.seedDefaults()
 	return repo
+}
+
+// Match the previous shipped defaults byte for byte. Never replace a local
+// expression or re-enable a rule that an administrator disabled.
+var previousRiskPatterns = map[string]string{
+	"invoice_tax_keywords":    `(?i)(发票|税号|纳税识别号|开票信息|invoice|tax id|vat|tin)`,
+	"legal_document_keywords": `(?i)(法务意见|诉讼|仲裁|保密协议|NDA|legal opinion|litigation|arbitration|non-disclosure agreement)`,
+	"org_roster_keywords":     `(?i)(组织架构|员工名单|花名册|通讯录|organization chart|employee roster|staff roster|directory)`,
+	"resume_cv_keywords":      `(?i)\b(简历|履历|resume|curriculum vitae|work experience|employment history|education history|expected salary)\b`,
+	"contract_quote_keywords": `(?i)(合同|报价单|投标|采购单|订单明细|contract|quote|quotation|proposal|tender|purchase order|order details)`,
 }
 
 func (r *riskRuleRepository) seedDefaults() {
@@ -39,6 +48,15 @@ func (r *riskRuleRepository) seedDefaults() {
 			panic(fmt.Errorf("failed to inspect risk rule %s: %w", item.RuleID, err))
 		}
 		if existing != nil {
+			if old, ok := previousRiskPatterns[item.RuleID]; ok && existing.Pattern == old {
+				_, err := r.sess.SQL().Exec(`UPDATE risk_rules SET pattern=?, updated_at=?
+					WHERE rule_id=? AND BINARY pattern=BINARY ? AND BINARY display_name=BINARY ?
+					AND BINARY description=BINARY ? AND severity=? AND action=? AND is_enabled=1 AND sort_order=?`,
+					item.Pattern, time.Now(), item.RuleID, old, item.DisplayName, item.Description, item.Severity, item.Action, item.SortOrder)
+				if err != nil {
+					panic(fmt.Errorf("failed to refresh built-in risk rule %s: %w", item.RuleID, err))
+				}
+			}
 			continue
 		}
 		rule := item
@@ -57,17 +75,14 @@ func (r *riskRuleRepository) normalizeDeprecatedActions() {
 	}
 }
 
-func (r *riskRuleRepository) normalizeDefaultRuleActions() {
-	for _, rule := range builtInRiskRules() {
-		if _, err := r.sess.SQL().Exec(
-			"UPDATE risk_rules SET action = ?, updated_at = ? WHERE rule_id = ?",
-			models.RiskActionRouteSecureModel,
-			time.Now(),
-			rule.RuleID,
-		); err != nil {
-			panic(fmt.Errorf("failed to normalize default risk rule action for %s: %w", rule.RuleID, err))
+// DefaultRiskRule returns a fresh copy of the shipped rule, without database metadata.
+func DefaultRiskRule(id string) (models.RiskRule, bool) {
+	for _, def := range builtInRiskRules() {
+		if def.RuleID == id {
+			return def, true
 		}
 	}
+	return models.RiskRule{}, false
 }
 
 func builtInRiskRules() []models.RiskRule {
@@ -176,7 +191,7 @@ func builtInRiskRules() []models.RiskRule {
 			RuleID:      "resume_cv_keywords",
 			DisplayName: "Resume or CV content",
 			Description: stringPtr("Detect resume and curriculum vitae related content."),
-			Pattern:     `(?i)\b(简历|履历|resume|curriculum vitae|work experience|employment history|education history|expected salary)\b`,
+			Pattern:     `(?i)(简历|履历|résumé|\b(curriculum vitae|work experience|employment history|education history|expected salary|resumes|cv|(?:my|your|his|her|their|a|the|candidate|applicant|employee|attached|job|personal|professional|updated|review|upload|send|read|parse)[ _-]+resume|resume[ _-]+(?:of|for|summary|document|file|text|screening|review|parser|details|sample))\b|\bresume(?:\s*[:：]|\.(?:pdf|docx?)\b|\s*$))`,
 			Severity:    models.RiskSeverityMedium,
 			Action:      models.RiskActionRouteSecureModel,
 			IsEnabled:   true,
@@ -226,7 +241,7 @@ func builtInRiskRules() []models.RiskRule {
 			RuleID:      "org_roster_keywords",
 			DisplayName: "Organization roster or directory",
 			Description: stringPtr("Detect organization charts, rosters, and internal directories."),
-			Pattern:     `(?i)(组织架构|员工名单|花名册|通讯录|organization chart|employee roster|staff roster|directory)`,
+			Pattern:     `(?i)(组织架构|员工名单|花名册|通讯录|organization chart|employee roster|staff roster|\b(company|employee|staff|internal|org(anization)?|team|people|personnel|contact|member|student|phone|corporate|address|user|customer|client|office|faculty|active)[ _-]+director(y|ies)\b|\bdirectory (of |listing of )?(employees|staff|contacts|members|people|users|customers)\b)`,
 			Severity:    models.RiskSeverityMedium,
 			Action:      models.RiskActionRouteSecureModel,
 			IsEnabled:   true,
@@ -256,7 +271,7 @@ func builtInRiskRules() []models.RiskRule {
 			RuleID:      "contract_quote_keywords",
 			DisplayName: "Contract or quote document",
 			Description: stringPtr("Detect contract, quotation, or tender document wording."),
-			Pattern:     `(?i)(合同|报价单|投标|采购单|订单明细|contract|quote|quotation|proposal|tender|purchase order|order details)`,
+			Pattern:     `(?i)(合同|报价单|投标|采购单|订单明细|\b(contracts?|quotations?|proposals?|tenders?|purchase order|order details|(?:price|sales|customer|vendor|supplier|client|project|service|insurance|commercial|cost|send|request|prepare|provide|the|a)[ _-]+quotes?|quote[ _-]+(?:for|from|price|number|amount|total|id|no))\b|\bquote\s*[:：#])`,
 			Severity:    models.RiskSeverityHigh,
 			Action:      models.RiskActionRouteSecureModel,
 			IsEnabled:   true,
@@ -266,7 +281,7 @@ func builtInRiskRules() []models.RiskRule {
 			RuleID:      "invoice_tax_keywords",
 			DisplayName: "Invoice or tax information",
 			Description: stringPtr("Detect invoice and tax identifier wording."),
-			Pattern:     `(?i)(发票|税号|纳税识别号|开票信息|invoice|tax id|vat|tin)`,
+			Pattern:     `(?i)(发票|税号|纳税识别号|开票信息|invoice|tax[ _-]?id|(?:^|[^a-z])(?:vat|tin)(?:id|number|no)?(?:[^a-z]|$))`,
 			Severity:    models.RiskSeverityHigh,
 			Action:      models.RiskActionRouteSecureModel,
 			IsEnabled:   true,
@@ -346,7 +361,7 @@ func builtInRiskRules() []models.RiskRule {
 			RuleID:      "legal_document_keywords",
 			DisplayName: "Legal or compliance document",
 			Description: stringPtr("Detect legal opinions, disputes, and NDA style wording."),
-			Pattern:     `(?i)(法务意见|诉讼|仲裁|保密协议|NDA|legal opinion|litigation|arbitration|non-disclosure agreement)`,
+			Pattern:     `(?i)(法务意见|诉讼|仲裁|保密协议|(?:^|[^a-z])ndas?(?:[^a-z]|$)|legal opinion|litigation|arbitration|non-disclosure agreement)`,
 			Severity:    models.RiskSeverityHigh,
 			Action:      models.RiskActionRouteSecureModel,
 			IsEnabled:   true,
