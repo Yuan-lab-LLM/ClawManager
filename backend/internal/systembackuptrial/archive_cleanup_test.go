@@ -127,16 +127,12 @@ func exerciseCleanup(t *testing.T, s *Service, router *gin.Engine, p trialEnviro
 		t.Fatal(err)
 	}
 	raw[0] ^= 1
-	if err = root.WriteFile(filename, raw, 0600); err != nil {
-		t.Fatal(err)
-	}
+	replaceTrialArtifact(t, root, filename, raw)
 	if !strings.Contains(string(request(1, input, 409)), "archive_copy_changed") {
 		t.Fatal("did not read back original")
 	}
 	raw[0] ^= 1
-	if err = root.WriteFile(filename, raw, 0600); err != nil {
-		t.Fatal(err)
-	}
+	replaceTrialArtifact(t, root, filename, raw)
 	if fake.patches != 0 {
 		t.Fatal(fake.patches)
 	}

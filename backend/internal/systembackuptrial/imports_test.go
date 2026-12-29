@@ -220,16 +220,12 @@ func TestImportedLiteRequiresBothPayloads(t *testing.T) {
 	}
 	a.Lite = &lite
 	raw, _ := json.Marshal(a)
-	if err := root.WriteFile(id+".receipt", raw, 0600); err != nil {
-		t.Fatal(err)
-	}
+	replaceTrialArtifact(t, root, id+".receipt", raw)
 	copy := inspectImport(root, p, id)
 	if !copy.Lite || copy.check(t.Context(), root) != nil {
 		t.Fatal(copy)
 	}
-	if err := root.WriteFile(lite.Name, make([]byte, lite.Size), 0600); err != nil {
-		t.Fatal(err)
-	}
+	replaceTrialArtifact(t, root, lite.Name, make([]byte, lite.Size))
 	copy = inspectImport(root, p, id)
 	if copy.check(t.Context(), root) == nil {
 		t.Fatal("modified Lite payload passed")

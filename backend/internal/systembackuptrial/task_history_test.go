@@ -16,6 +16,22 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// Sealed artifacts are read-only. Simulate replacement by the directory
+// owner without requiring write access to the original file or changing its mode.
+func replaceTrialArtifact(t *testing.T, root *os.Root, name string, data []byte) {
+	t.Helper()
+	info, err := root.Stat(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile(name+".replacement", data, info.Mode().Perm()); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Rename(name+".replacement", name); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestHistoryArchiveStatus(t *testing.T) {
 	dir := t.TempDir()
 	root, err := os.OpenRoot(dir)
@@ -50,14 +66,7 @@ func TestHistoryArchiveStatus(t *testing.T) {
 	if got := s.archiveState(t.Context(), entry, true); got != "verified" {
 		t.Fatal(got)
 	}
-	// Sealed files are read-only. Replace the directory entry with a damaged
-	// file of the same size and permissions, as an unprivileged owner can.
-	if err := root.WriteFile("damaged.trial", make([]byte, r.Size), 0400); err != nil {
-		t.Fatal(err)
-	}
-	if err := root.Rename("damaged.trial", r.Name); err != nil {
-		t.Fatal(err)
-	}
+	replaceTrialArtifact(t, root, r.Name, make([]byte, r.Size))
 	if got := s.archiveState(t.Context(), entry, true); got != "changed" {
 		t.Fatal(got)
 	}
