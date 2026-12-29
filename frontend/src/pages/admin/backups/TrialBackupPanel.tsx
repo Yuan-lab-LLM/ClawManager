@@ -1,5 +1,22 @@
+import { RestoreChecks, type WorkspaceCapacity } from './TrialRestoreChecks';
+import { checkStage, type RestoreCheck } from './trialCheckLabels';
+import { PreflightSummary, RestoreIssue, RestoreProgress } from './TrialRestoreDiagnostics';
+import TrialArchiveSwitch from './TrialArchiveSwitch';
+import type { SwitchTarget } from './archiveStep';
+import TrialArchives from './TrialArchives';
+import TrialImports from './TrialImports';
+import TrialRetention from './TrialRetention';
+import TrialBackupSchedule from './TrialBackupSchedule';
+import TrialReprepare from './TrialReprepare';
 import TrialComparison, { type Comparison } from './TrialComparison';
-import TrialHistory, { type Entry } from './TrialHistory';
+import { BackupNotifications, RestoreAlert } from './BackupAlerts';
+import TrialOverview from './TrialOverview';
+import TrialAudit from './TrialAudit';
+import OffsiteStatus, { type OffsiteCopy } from './OffsiteStatus';
+import TrialSourceSetup from './TrialSourceSetup';
+import TrialRecoveryCopies from './TrialRecoveryCopies';
+import TrialOffsite from './TrialOffsite';
+import TrialHistory, { type Entry, type HistoryHandle } from './TrialHistory';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isAxiosError } from 'axios';
 import { Badge, Button, MessageBar, MessageBarBody, MessageBarTitle } from '@fluentui/react-components';
@@ -18,6 +35,8 @@ import {
 const route = '/admin/system-backup/trial';
 type RuntimeActivation = { backupID: string; namespace: string; proof: string };
 type Task = {
+  offsite?: OffsiteCopy;
+  restore_checks?: RestoreCheck[];
   archive_deleted?: boolean;
   started_ms?: number;
   finished_ms?: number;
@@ -48,6 +67,7 @@ type InstanceContentReceipt = Pick<Task, 'hermes_history' | 'native_history' | '
   workspace_directory?: { relative_dir: string };
 };
 type RestorePreflight = Pick<Task, 'readback_verified' | 'ciphertext_sha256' | 'counts' | 'hermes_history' | 'native_history' | 'workspace_files' | 'instance_contents' | 'team_backup' | 'team_backups'> & {
+  workspace_capacity?: WorkspaceCapacity;
   comparison?: Comparison;
   workspace_directory?: { user_id: number; instance_id: number; relative_dir: string };
   backup_id: string;
@@ -80,6 +100,16 @@ function InstanceContentReceipts({ items, zh }: { items?: InstanceContentReceipt
   </ul>;
 }
 
+function restoreRequestProblem(error: unknown, starting = false) {
+  const response = isAxiosError<{ code?: string; restore_missing?: string[] }>(error) ? error.response : undefined;
+  if (response?.status === 403) return 'restore_forbidden';
+  const code = response?.data?.code;
+  if (code === 'trial_task_running' || code === 'history_unavailable') return code;
+  const missing = response?.data?.restore_missing?.[0];
+  if (typeof missing === 'string' && missing) return missing;
+  return starting ? 'restore_unconfirmed' : 'preflight_unavailable';
+}
+
 const mountReadinessCodes = new Set(['source_credential', 'restore_credential', 'restore_read_credential', 'encryption_key']);
 
 function waitingForProjectedMaterials(ready?: Readiness) {
@@ -99,11 +129,16 @@ export default function TrialBackupPanel() {
   const [readinessError, setReadinessError] = useState(false);
   const [taskPollError, setTaskPollError] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [restoreError, setRestoreError] = useState<string>();
   const [preflight, setPreflight] = useState<RestorePreflight>();
   const [checkingEnvironment, setCheckingEnvironment] = useState(true);
   const [checkingBackup, setCheckingBackup] = useState(false);
   const [preparing, setPreparing] = useState(false);
   const [revision, setRevision] = useState(0);
+  const [checkVersion, setCheckVersion] = useState('');
+  const [managingImport, setManagingImport] = useState(false);
+  const [importRevision, setImportRevision] = useState(0);
+  const [archiveRevision, setArchiveRevision] = useState(0);
   const [handoff, setHandoff] = useState<TrialRestoreHandoff>();
   const [handoffError, setHandoffError] = useState<'invalid' | 'placement'>();
   const [readingHandoff, setReadingHandoff] = useState(false);
@@ -111,9 +146,13 @@ export default function TrialBackupPanel() {
   const [importState, setImportState] = useState<'received' | 'invalid' | 'conflict' | 'unavailable'>();
   const [scopeOpen, setScopeOpen] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [switchTarget, setSwitchTarget] = useState<SwitchTarget>();
   const [activation, setActivation] = useState<RuntimeActivation>();
-  const [activationError, setActivationError] = useState<'rejected' | 'unverified' | 'team' | 'workspace' | 'reset'>();
+  const [activationError, setActivationError] = useState<'rejected' | 'unverified' | 'team' | 'workspace' | 'reset' | 'restore_target_migrations' | 'restore_target_migrations_unavailable'>();
   const deliveryInput = useRef<HTMLInputElement>(null);
+  const historyRef = useRef<HistoryHandle>(null);
+  const focusAfterPreflight = useRef(false);
+  const checkButton = useRef<HTMLButtonElement>(null);
   const scopeToggle = useRef<HTMLButtonElement>(null);
   const returnToScopeToggle = useRef(false);
   const activateAfterRestore = useRef<string>(undefined);
@@ -130,7 +169,7 @@ export default function TrialBackupPanel() {
     !task?.backup_id || task.backup_id === backupID;
   const preparationRunning = ready?.environment?.state === 'running';
   const materialsPending = waitingForProjectedMaterials(ready);
-  const actionPending = checkingEnvironment || readinessError || running || busy || checkingBackup ||
+  const actionPending = !!switchTarget || (profile?.side === 'target' && taskPollError) || managingImport || checkingEnvironment || readinessError || running || busy || checkingBackup ||
     preparing || readingHandoff || !!transferring || !!activation;
   const canStartBackup = !!ready && !ready.missing?.length && !actionPending;
   const handoffPlacementDiffers = !!handoff && !!ready && (profile?.side !== 'target' || !matchesTrialHandoff(handoff, profile));
@@ -144,17 +183,21 @@ export default function TrialBackupPanel() {
   const sameRestoredArtifact = restored && task.backup_id === backupID &&
     (!handoff || handoff.ciphertext_sha256 === task.ciphertext_sha256) &&
     (!matchingPreflight?.ciphertext_sha256 || matchingPreflight.ciphertext_sha256 === task.ciphertext_sha256);
-  const canRestore = canCheck && !ready?.runtime_admitted && !sameRestoredArtifact &&
-    !!matchingPreflight?.readback_verified && !!matchingPreflight.ciphertext_sha256 && !matchingPreflight.missing && !handoffDigestDiffers;
+  const validDigest = /^[a-f0-9]{64}$/.test(matchingPreflight?.ciphertext_sha256 ?? '');
+  const preflightProblem = handoffDigestDiffers ? 'handoff_mismatch' : matchingPreflight?.missing ||
+    (ready?.runtime_admitted ? 'target_runtime_admitted' : resetPending ? 'reset_pending' : ready?.restore_missing?.[0]) ||
+    (matchingPreflight?.readback_verified !== true || !validDigest ? 'preflight_incomplete' : undefined);
+  const canRestore = canCheck && !!matchingPreflight && !preflightProblem && !sameRestoredArtifact;
   const resetAvailable = !ready?.runtime_admitted && profile?.side === 'target' && !!profile.source.lite_site_snapshot_uid &&
     !!profile.target.runtime_activation && ready?.environment?.state === 'prepared';
   const exportHandoff = !task?.archive_deleted && profile?.side === 'source' && task?.status === 'succeeded' && task.readback_verified && task.id === task.backup_id
     ? createTrialHandoff(profile, task.backup_id, task.ciphertext_sha256) : undefined;
   const canActivate = !!profile?.target.runtime_activation && sameRestoredArtifact && !resetPending && !handoffPlacementDiffers &&
-    !matchingPreflight?.missing;
+    (!matchingPreflight || !preflightProblem);
 
   const clearHandoff = useCallback(() => {
     setError(false);
+    setRestoreError(undefined);
     setHandoff(undefined);
     setHandoffError(undefined);
     setBackupID('');
@@ -204,7 +247,7 @@ export default function TrialBackupPanel() {
   }, [preparationRunning, materialsPending]);
 
   useEffect(() => {
-    if (activation || busy) return;
+    if (!ready || ready.setup_available || ready.reprepare || activation || switchTarget || busy) return;
     const controller = new AbortController();
     let timer: number | undefined;
     async function poll() {
@@ -233,7 +276,7 @@ export default function TrialBackupPanel() {
     }
     void poll();
     return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [revision, mayAutofillBackup, activation, busy, clearHandoff]);
+  }, [revision, ready, mayAutofillBackup, activation, switchTarget, busy, clearHandoff]);
 
   useEffect(() => {
     if (!activation) return;
@@ -285,7 +328,8 @@ export default function TrialBackupPanel() {
       const code = isAxiosError<{ code?: string }>(failure) ? failure.response?.data?.code : undefined;
       const status = isAxiosError(failure) ? failure.response?.status : undefined;
       if (code || (status !== undefined && status < 500)) {
-        const reason = code === 'trial_activation_workspace_unavailable' ? 'workspace'
+        const reason = code === 'restore_target_migrations' || code === 'restore_target_migrations_unavailable' ? code
+          : code === 'trial_activation_workspace_unavailable' ? 'workspace'
           : code === 'reset_pending' ? 'reset'
           : code === 'trial_team_runtime_not_ready' ? 'team' : 'rejected';
         setActivationError(reason);
@@ -300,12 +344,13 @@ export default function TrialBackupPanel() {
     void activateRuntime();
   }, [actionPending, activateRuntime, canActivate, task]);
 
-  function refreshReadiness() {
+  const refreshReadiness = useCallback(() => {
     setCheckingEnvironment(true);
     setReadinessError(false);
     setPreflight(undefined);
+    setRestoreError(undefined);
     setRevision((value) => value + 1);
-  }
+  }, []);
 
   async function prepareEnvironment() {
     setPreparing(true);
@@ -324,35 +369,36 @@ export default function TrialBackupPanel() {
     }
   }
 
-  async function retryRestore(entry: Entry) {
+  useEffect(() => {
+    if (!focusAfterPreflight.current || checkingBackup) return;
+    focusAfterPreflight.current = false;
+    checkButton.current?.focus();
+  }, [checkingBackup, handoff]);
+
+  async function retryRestore(entry: Pick<Entry, 'backup_id' | 'ciphertext_sha256'>) {
     if (!profile || profile.side !== 'target' || !entry.backup_id || !entry.ciphertext_sha256 || resetPending) throw Error();
     const pinned = createTrialHandoff(profile, entry.backup_id, entry.ciphertext_sha256);
     if (!pinned) throw Error();
     clearHandoff();
     setBackupID(entry.backup_id);
     setHandoff(pinned);
-    setCheckingBackup(true);
-    try {
-      const { data } = await api.post<RestorePreflight>(route + '/backups/' + entry.backup_id + '/preflight');
-      setPreflight(data);
-      requestAnimationFrame(() => document.getElementById('trial-check-backup')?.focus());
-    } finally {
-      setCheckingBackup(false);
-    }
+    focusAfterPreflight.current = true;
+    await checkBackup(entry.backup_id);
   }
 
-  async function checkBackup() {
-    if (!canCheck) return;
+  async function checkBackup(id: string) {
+    setRestoreError(undefined);
     setCheckingBackup(true);
     setError(false);
     setPreflight(undefined);
     setImportState(undefined);
     setActivationError(undefined);
     try {
-      const { data } = await api.post<RestorePreflight>(route + '/backups/' + backupID + '/preflight');
-      setPreflight(data);
-    } catch {
-      setError(true);
+      const { data } = await api.post<RestorePreflight>(route + '/backups/' + id + '/preflight', undefined, { timeout: 60_000 });
+      if (data?.backup_id !== id) setRestoreError('preflight_mismatch');
+      else setPreflight(data);
+    } catch (failure) {
+      setRestoreError(restoreRequestProblem(failure));
     } finally {
       setCheckingBackup(false);
     }
@@ -388,8 +434,11 @@ export default function TrialBackupPanel() {
         closeBackupScope();
       }
       refreshReadiness();
-    } catch {
-      setError(true);
+    } catch (failure) {
+      if (restore) {
+        setPreflight(undefined);
+        setRestoreError(restoreRequestProblem(failure, true));
+      } else setError(true);
     } finally {
       setBusy(false);
     }
@@ -478,6 +527,7 @@ export default function TrialBackupPanel() {
       setHandoff(verified);
       setBackupID(verified.backup_id);
       setImportState('received');
+      setImportRevision(n => n + 1);
     } catch (err) {
       const code = isAxiosError<{ code?: string }>(err) ? err.response?.data?.code : undefined;
       setImportState(code === 'invalid_trial_artifact_package' ? 'invalid'
@@ -506,6 +556,9 @@ export default function TrialBackupPanel() {
     restore_workspace_instance: '目标工作区缺少实例根目录，请联系平台准备',
     backup_scope_changed: '选定范围或准备内容已变化，请重新读取后选择。',
     history_unavailable: '任务记录写入失败', running: '运行中', succeeded: '成功', failed: '失败',
+    schedule_workspace_unavailable: '无法读取实时工作区，请检查来源和只读挂载。未使用旧快照。',
+    schedule_workspace_changed: '采集期间工作区或源数据发生变化，或文件未通过复核。请确认实例和团队已停止后重试。',
+    schedule_not_ready: '定时备份执行时源端未就绪，请检查环境。',
     source_credential: '源库凭据', source_isolation: '源库身份或只读授权',
     source_schema: '源库表结构', encryption_key: '备份加密密钥', storage_mounts: '专用存储挂载',
     storage_write_readback: '存储写入或独立读回', restore_isolation: '目标隔离与 MySQL 身份',
@@ -522,6 +575,8 @@ export default function TrialBackupPanel() {
     trial_environment_preparation: '环境准备尚未通过',
     restore_target_schema: '目标库缺少用户、配额或实例所需的表结构，请检查迁移',
     restore_target_database: '无法检查目标库的表结构',
+    restore_target_migrations: '恢复库缺少当前版本所需的迁移。请平台管理员补齐迁移后重新检查。',
+    restore_target_migrations_unavailable: '无法核对恢复库的迁移记录。请检查数据库连接和读取权限。',
     restore_database_mismatch: '写入和只读凭据指向不同的库', restore_accounts_shared: '写入和只读必须使用独立账号',
     restore_writer_database: '无法使用写入凭据连接目标库', restore_writer_isolation: '写入连接的目标库身份不匹配',
     restore_reader_database: '无法使用只读凭据连接或检查目标库', restore_reader_isolation: '只读连接身份或 SELECT 授权不符合要求',
@@ -530,6 +585,9 @@ export default function TrialBackupPanel() {
     trial_artifact_import_unavailable: '接收器无法在导入卷写入并读回',
   } : {
     reset_restore: 'Clear isolated restore data', done: 'Completed',
+    schedule_workspace_unavailable: 'Check the live workspace and its read-only mount. No previous snapshot was used.',
+    schedule_workspace_changed: 'Source data changed or workspace verification failed. Stop instances and teams before retrying.',
+    schedule_not_ready: 'The source was not ready at the scheduled time. Check the environment.',
     running: 'Running', succeeded: 'Succeeded', failed: 'Failed',
     reset_pending: 'The previous reset is incomplete. Finish clearing the data before restoring a backup or enabling the entry point.',
     target_runtime_admitted: 'A previously activated site is protected against overwrite. Import and inspection are still available.',
@@ -555,6 +613,8 @@ export default function TrialBackupPanel() {
     trial_environment_preparation: 'Environment preparation is pending',
     restore_target_schema: 'The target lacks the required user, quota, or instance schema. Check its migrations.',
     restore_target_database: 'Cannot inspect the target database schema',
+    restore_target_migrations: 'The restore database is missing required migrations. Ask an administrator to apply them and check again.',
+    restore_target_migrations_unavailable: 'Could not verify restore database migrations. Check connectivity and read access.',
     restore_database_mismatch: 'Writer and reader credentials must point to the same target database',
     restore_accounts_shared: 'Writer and reader must use separate accounts',
     restore_writer_database: 'Cannot connect to the target database with the writer credentials',
@@ -565,7 +625,15 @@ export default function TrialBackupPanel() {
     restore_writer_grants: 'The writer needs SELECT, INSERT, UPDATE, and DELETE on the target database',
     trial_artifact_import_unavailable: 'The importer could not write and verify the import volume',
   };
-  const label = (code: string) => labels[code] ?? code.replaceAll('_', ' ');
+  Object.assign(labels, zh ? { verify_workspace_files: '复核工作区文件' } : {
+    prepare: 'Prepare', readback: 'Read and check backup', restore: 'Write target database', verify: 'Verify restored data',
+    restore_hermes_history: 'Restore Hermes conversations', restore_workspace_files: 'Restore workspace files',
+    verify_workspace_files: 'Verify workspace files', restore_isolation: 'Check target isolation and database identity',
+    restore_credential: 'Check target write credentials', restore_read_credential: 'Check target read credentials',
+    restore_placement: 'Check target storage and namespace', restore_database_name: 'Check the target database name',
+    restore_artifact_mount: 'Check the read-only import mount', encryption_key: 'Check the backup encryption key',
+  });
+  const label = (code: string) => labels[code] ?? checkStage(code, zh) ?? code.replaceAll('_', ' ');
   Object.assign(labels, zh ? {
     team_not_stopped: '团队未完成整队停止，或仍有任务和写入。',
     team_scope: '团队、账号、成员或工作区与登记范围不符。',
@@ -601,17 +669,34 @@ export default function TrialBackupPanel() {
   const button = 'app-button-secondary max-md:min-h-11';
   const disclosure = 'w-fit cursor-pointer rounded-sm py-1 font-medium text-[var(--cm-muted)] hover:text-[var(--cm-ink)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--cm-focus)] max-md:py-3';
   const importDeliveryLabel = zh ? '导入备份交付包' : 'Import backup delivery package';
+  if (ready?.setup_available && !profile) return <TrialSourceSetup checking={checkingEnvironment} error={readinessError} onCheck={refreshReadiness} />;
+  if (switchTarget) return <TrialArchiveSwitch target={switchTarget} onReturn={() => { setSwitchTarget(undefined); refreshReadiness(); }} />;
+  if (ready?.reprepare) return <TrialReprepare admitted={ready.runtime_admitted === true} key={ready.reprepare.restore_run_id} status={ready.reprepare}
+    checking={checkingEnvironment} error={readinessError} onCheck={refreshReadiness}
+    onUpdate={reprepare => setReady({ ...ready, reprepare })} />;
+
   return <section className="min-w-0 space-y-4" aria-label={zh ? '备份与恢复' : 'Backup and restore'}>
+    {profile?.side === 'source' && !scopeOpen &&
+      <TrialOverview key={profile.revision} revision={[task?.id, task?.status, revision, archiveRevision, checkVersion].join('/')}
+        showRecords={filter => historyRef.current?.show(filter)} />}
+    {profile?.side === 'target' && !ready?.runtime_admitted && <RestoreAlert
+      revision={[profile.revision, task?.id, task?.status, revision].join('/')}
+      onShow={outcome => historyRef.current?.showRestore('', outcome)} />}
     <TrialEnvironment environment={ready?.environment} readiness={ready} checking={checkingEnvironment}
       disabled={running || busy || checkingBackup || readingHandoff || !!transferring} checkDisabled={checkingBackup || preparing || readingHandoff || !!transferring}
       preparing={preparing} label={label} onCheck={() => { setError(false); refreshReadiness(); }}
       onPrepare={() => void prepareEnvironment()} />
-    {ready && profile?.side !== 'target' && !scopeOpen && <div>
+    {profile?.side === 'source' && !scopeOpen && <BackupNotifications revision={profile.revision} />}
+    {profile?.side === 'source' && !scopeOpen && <TrialOffsite key={'offsite/' + profile.revision} registered={!!profile.source.offsite_secret}
+      disabled={actionPending} onSave={() => setRevision(value => value + 1)} />}
+    {ready && profile?.side !== 'target' && !scopeOpen && <div className="flex flex-wrap items-start gap-3">
       <Button type="button" appearance="primary" className="max-md:!min-h-11" ref={scopeToggle}
         disabledFocusable={!canStartBackup} aria-expanded={profile?.side === 'source' ? false : undefined}
         onClick={() => profile?.side === 'source' ? setScopeOpen(true) : void start(false)}>
         {zh ? '创建备份' : 'Create backup'}
       </Button>
+      {profile?.side === 'source' && profile.source.lite_site_snapshot_uid &&
+        <TrialBackupSchedule ready={!ready.missing?.length && !readinessError && !checkingEnvironment} />}
     </div>}
     {scopeOpen && <TrialBackupScope reason={label} key={profile?.source.lite_site_snapshot_uid ?? 'standard'} disabled={!canStartBackup}
       teamID={registeredTeamID} teamIDs={registeredTeamIDs} liteSiteRegistered={!!profile?.source.lite_site_snapshot_uid}
@@ -619,7 +704,22 @@ export default function TrialBackupPanel() {
       skillHubRegistered={profile?.side === 'source' && profile.source.skill_hub_backup === true}
       resourcesRegistered={profile?.side === 'source' && profile.source.resources_backup === true}
       onCancel={closeBackupScope} onCreate={(selection) => void start(false, selection)} />}
-    {(error || readinessError || taskPollError) && <p role="alert" className="text-sm text-[var(--cm-error)]">{zh ? '请求失败，请检查就绪状态后重试。' : 'Request failed. Check readiness and try again.'}</p>}
+    {taskPollError && profile?.side === 'target' && <p role="alert" className="text-sm text-[var(--cm-warning)]">
+      {zh ? '暂时无法更新恢复任务，正在自动重试。当前显示的是上次获取的状态。' : 'Restore status is unavailable. Retrying automatically. Showing the last known status.'}
+    </p>}
+    {(error || readinessError || (taskPollError && profile?.side !== 'target')) && <p role="alert" className="text-sm text-[var(--cm-error)]">{zh ? '请求失败，请检查就绪状态后重试。' : 'Request failed. Check readiness and try again.'}</p>}
+    {ready?.recovery_store && profile?.side === 'target' && <TrialOffsite key={'recovery/' + profile.revision}
+      registered recovery disabled={actionPending} onSave={() => setRevision(value => value + 1)}>
+      <TrialRecoveryCopies disabled={actionPending} available={!!ready.import_available && !resetPending && !ready.restore_missing?.length}
+        onBusy={setManagingImport} onImport={async pick => {
+          const { data } = await api.post<TrialRestoreHandoff>(route + '/offsite/import', pick, {
+            timeout: profile.source.lite_site_snapshot_uid ? 0 : 240_000,
+          });
+          if (data?.backup_id !== pick.backup_id || !matchesTrialHandoff(data, profile)) throw Error();
+          setImportRevision(n => n + 1);
+          await retryRestore(data);
+        }} />
+    </TrialOffsite>}
     {ready && profile?.side !== 'source' && <section aria-labelledby="restore-backup-title" className="app-panel min-w-0 space-y-3 p-4 text-sm">
       <h2 id="restore-backup-title" className="text-base font-semibold text-[var(--cm-ink)]">{zh ? '恢复备份' : 'Restore backup'}</h2>
       <p className="text-[var(--cm-muted)]">{zh ? '恢复后的实例默认为停止状态。' : 'Instances are stopped after restore.'}</p>
@@ -675,7 +775,7 @@ export default function TrialBackupPanel() {
           }}
             className="app-input w-72 max-w-full font-mono max-md:min-h-11" />
         </label>
-        <button id="trial-check-backup" type="button" className={button} disabled={!canCheck} onClick={() => void checkBackup()}>
+        <button ref={checkButton} id="trial-check-backup" type="button" className={button} disabled={!canCheck} onClick={() => canCheck && void checkBackup(backupID)}>
           {checkingBackup ? (zh ? '正在检查备份…' : 'Checking backup…') : (zh ? '检查此备份' : 'Check this backup')}
         </button>
         {!sameRestoredArtifact && <button type="button" className="app-button-primary max-md:min-h-11" disabled={!canRestore}
@@ -691,7 +791,10 @@ export default function TrialBackupPanel() {
           {zh ? '清除备份选择' : 'Clear backup selection'}
         </button>}
       </div>
-      {ready.runtime_admitted && matchingPreflight?.missing !== 'target_runtime_admitted' &&
+      {restoreError && <MessageBar intent="error" layout="multiline" role="alert"><MessageBarBody>
+        <RestoreIssue code={restoreError} zh={zh} label={label} />
+      </MessageBarBody></MessageBar>}
+      {ready.runtime_admitted && !matchingPreflight &&
         <MessageBar intent="warning"><MessageBarBody>{label('target_runtime_admitted')}</MessageBarBody></MessageBar>}
       {resetPending && !resetting && <MessageBar intent="warning"><MessageBarBody>{label('reset_pending')}</MessageBarBody></MessageBar>}
     </section>}
@@ -705,11 +808,8 @@ export default function TrialBackupPanel() {
       {zh ? '隔离恢复数据已清空，可以选择备份重新恢复。' : 'Isolated restore data cleared. Select a backup to restore.'}
     </p>}
     {matchingPreflight && <div aria-live="polite" className="app-panel min-w-0 space-y-2 p-4 text-sm text-[var(--cm-text)]">
-      <p className={matchingPreflight.missing || handoffDigestDiffers ? 'text-[var(--cm-warning)]' : 'text-[var(--cm-success)]'}>{matchingPreflight.missing
-        ? label(matchingPreflight.missing)
-        : handoffDigestDiffers
-          ? (zh ? '目标导入的密文摘要与交接单不一致。' : 'The imported ciphertext digest differs from the handoff.')
-          : (zh ? '产物读回和恢复内容预检通过' : 'Artifact readback and restore content checks passed')}</p>
+      <PreflightSummary capacity={matchingPreflight.workspace_capacity} problem={preflightProblem} readback={matchingPreflight.readback_verified === true}
+        digestOK={validDigest && !handoffDigestDiffers} pinned={!!handoff} zh={zh} label={label} />
       {matchingPreflight.ciphertext_sha256 && <p className="break-all">{zh ? '密文 SHA-256' : 'Ciphertext SHA-256'} <code>{matchingPreflight.ciphertext_sha256}</code></p>}
       {matchingPreflight.counts && <p>{zh
         ? `${matchingPreflight.counts.users ?? 0} 个用户 · ${matchingPreflight.counts.instances ?? 0} 个实例`
@@ -740,14 +840,17 @@ export default function TrialBackupPanel() {
           : profile?.side === 'target' || (task.backup_id && task.backup_id !== task.id) ? (zh ? '恢复任务' : 'Restore task')
             : (zh ? '备份任务' : 'Backup task')}</h2>
         <Badge appearance="tint" color={running ? 'brand' : task.status === 'failed' ? 'danger' : 'success'}>{label(task.status)}</Badge>
-        {!task.operation && task.status !== 'succeeded' && <span>{label(task.stage)}</span>}
+        {!task.operation && task.status !== 'succeeded' && (!running || profile?.side !== 'target') && <span>{label(task.stage)}</span>}
       </div>
+      {running && !task.operation && profile?.side === 'target' && <RestoreProgress stage={task.stage} progress={task.progress} label={label} zh={zh} />}
       {task.history_error && <p role="alert">{zh ? '任务记录写入失败，请保留任务编号。' : 'History write failed. Save the task ID.'}</p>}
       {task.started_ms && <p className="tabular-nums">{new Date(task.started_ms).toLocaleString(locale)}
         {task.finished_ms && ' · ' + ((task.finished_ms - task.started_ms) / 1000).toFixed(1) + ' s'}
         {!!task.archive_bytes && ' · ' + task.archive_bytes.toLocaleString(locale) + ' B'}</p>}
       {!!task.progress?.total && <p role="status" className="tabular-nums">
-        {zh ? '已处理工作区' : 'Workspaces processed'} {task.progress.completed} / {task.progress.total}
+        {task.stage === 'verify_workspace_files' ? (zh ? '已复核工作区' : 'Workspaces verified')
+          : task.stage === 'restore_workspace_files' ? (zh ? '已写入工作区' : 'Workspaces written')
+          : (zh ? '已处理工作区' : 'Workspaces processed')} {task.progress.completed} / {task.progress.total}
         {!!task.progress.entries && ' · ' + task.progress.entries.toLocaleString(locale) + (zh ? ' 项' : ' entries')}
         {!!task.progress.bytes && ' · ' + task.progress.bytes.toLocaleString(locale) + ' B'}
         {task.progress.instance_id && ' · #' + task.progress.instance_id}
@@ -755,7 +858,9 @@ export default function TrialBackupPanel() {
       {task.status === 'failed' && <MessageBar intent="error" layout="multiline" role="alert" className="max-w-4xl">
         <MessageBarBody>
           <MessageBarTitle>{zh ? '任务失败' : 'Task failed'}</MessageBarTitle>
-          {task.error ? label(task.error) : label(task.stage)}
+          {profile?.side === 'target' && !task.operation
+            ? <RestoreIssue code={task.error || 'failed'} stage={task.stage} zh={zh} label={label} />
+            : task.error ? label(task.error) : label(task.stage)}
         </MessageBarBody>
       </MessageBar>}
       {task.backup_mode === 'selected' && <p>{zh ? '范围：选定账号和实例' : 'Scope: selected accounts and instances'}</p>}
@@ -768,7 +873,7 @@ export default function TrialBackupPanel() {
           {transferring === 'download' ? (zh ? '正在下载交付包…' : 'Downloading delivery package…')
             : (zh ? '下载备份交付包' : 'Download backup delivery package')}
         </button>
-        <details>
+        {!profile?.deferred_target && <details>
           <summary className={disclosure}>{zh ? '单独传输备份原件' : 'Transfer backup files separately'}</summary>
           <div className="space-y-2 py-1">
             <p className="break-all">{zh ? '请另行交付 ' : 'Deliver '}
@@ -780,9 +885,13 @@ export default function TrialBackupPanel() {
               {zh ? '下载恢复交接单' : 'Download restore handoff'}
             </button>
           </div>
-        </details>
+        </details>}
       </div>}
-      {task.readback_verified && <p className="text-[var(--cm-success)]">{zh ? '独立读回校验通过' : 'Independent readback verified'}</p>}
+      <RestoreChecks checks={task.restore_checks} zh={zh} />
+      {task.readback_verified && (profile?.side !== 'target' || task.status === 'succeeded') && <p className="text-[var(--cm-success)]">
+        {task.offsite ? (zh ? '本地备份校验通过' : 'Local backup verified') : (zh ? '独立读回校验通过' : 'Independent readback verified')}
+      </p>}
+      {task.offsite && <p><OffsiteStatus copy={task.offsite} /></p>}
       {restored && !resetPending && <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
         <span className="font-semibold text-[var(--cm-success)]">{zh ? '数据已恢复' : 'Data restored'}</span>
         {profile?.target.runtime_activation && <span>{activation
@@ -807,6 +916,7 @@ export default function TrialBackupPanel() {
           : activationError === 'workspace'
           ? (zh ? '共享工作区卷未就绪。请在目标集群核对工作区卷的绑定状态和存储类。'
             : 'The shared workspace volume is unavailable. Check its binding and storage class on the target cluster.')
+          : activationError === 'restore_target_migrations' || activationError === 'restore_target_migrations_unavailable' ? label(activationError)
           : activationError === 'reset' ? label('reset_pending')
           : activationError === 'rejected'
           ? (zh ? '无法启用隔离运行入口。请核对恢复结果和目标部署登记。' : 'Cannot enable the isolated runtime. Check the restore result and target Deployment registration.')
@@ -833,10 +943,30 @@ export default function TrialBackupPanel() {
         </dl>
       </details>
     </div>}
-    {profile && <TrialHistory key={profile.side} revision={[task?.id, task?.stage, task?.status, revision].join('/')}
+    {profile?.side === 'source' && profile.source.lite_site_snapshot_uid &&
+      <TrialRetention revision={[task?.id, task?.status, task?.offsite?.status, revision, archiveRevision, checkVersion].join('/')} disabled={actionPending} onCleanup={refreshReadiness} />}
+    {profile?.side === 'source' && profile.source.lite_site_snapshot_uid &&
+      <section className="app-panel min-w-0 space-y-2 p-4" aria-label={zh ? '备份校验' : 'Backup integrity'}>
+        <h2 className="text-base font-semibold">{zh ? '备份校验' : 'Backup integrity'}</h2>
+        <TrialBackupSchedule verification ready={!actionPending} revision={[revision, archiveRevision].join('/')} onChecked={setCheckVersion} />
+      </section>}
+    {ready && profile?.side === 'target' && <TrialImports key={profile.revision + '/' + importRevision}
+      revision={[task?.id, task?.status, revision, archiveRevision].join('/')} selected={backupID}
+      disabled={actionPending} canCheck={!resetPending && !ready.restore_missing?.length}
+      onHistory={id => historyRef.current?.showRestore(id)}
+      onBusy={setManagingImport} onChange={invalidate => {
+        if (invalidate && invalidate === backupID) clearHandoff();
+        setArchiveRevision(n => n + 1);
+      }} onSelect={(id, digest) => retryRestore({ backup_id: id, ciphertext_sha256: digest })} />}
+    {ready?.archive_history && profile?.side === 'target' && <TrialArchives key={profile.revision} onSwitch={setSwitchTarget}
+      revision={[importRevision, archiveRevision, revision].join('/')}
+      disabled={actionPending || !!resetPending || !!ready.restore_missing?.length}
+      onSelect={(id, digest) => retryRestore({ backup_id: id, ciphertext_sha256: digest })} />}
+    {profile && <TrialHistory ref={historyRef} key={profile.side} source={profile.side === 'source'} onArchiveChange={() => setArchiveRevision(n => n + 1)} revision={[task?.id, task?.stage, task?.status, task?.offsite?.status, revision, checkVersion].join('/')}
       disabled={actionPending} label={label} retryRestore={retryRestore} onChange={deleted => {
         if (deleted) setTask(previous => previous?.id === deleted ? { ...previous, archive_deleted: true } : previous);
         refreshReadiness();
       }} download={entry => void downloadDelivery(entry)} />}
+    {profile && <TrialAudit key={profile.side + profile.revision} revision={[task?.id, task?.status, revision, archiveRevision, checkVersion].join('/')} />}
   </section>;
 }

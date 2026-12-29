@@ -56,7 +56,7 @@ func readRuntimeProof(root *os.Root, name string, expected []byte) (bool, error)
 	return true, nil
 }
 
-func admitTrialRuntime(ctx context.Context, reader, writer *sql.DB, root *os.Root, proof []byte, verifyInitialRestore func() error) error {
+func admitTrialRuntime(ctx context.Context, reader, writer *sql.DB, root *os.Root, proof []byte, verifyInitialRestore func() error, initialize func(*sql.Tx) error) error {
 	const read = "SELECT proof FROM trial_runtime_admission WHERE id = 1"
 	var recorded []byte
 	err := reader.QueryRowContext(ctx, read).Scan(&recorded)
@@ -108,7 +108,23 @@ func admitTrialRuntime(ctx context.Context, reader, writer *sql.DB, root *os.Roo
 
 	// Reuse the row only if it independently reads back as the same proof.
 	// This covers concurrent first starts and a lost INSERT response.
-	_, _ = writer.ExecContext(ctx, "INSERT INTO trial_runtime_admission (id, proof) VALUES (1, ?)", proof)
+	tx, err := writer.BeginTx(ctx, nil)
+	if err != nil {
+		return errRuntimeAdmission
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, "INSERT INTO trial_runtime_admission (id, proof) VALUES (1, ?)", proof); err == nil {
+		// The proof and any target-side models are published together. A failed
+		// import leaves the original restore verifiable on the next attempt.
+		if initialize != nil {
+			if err := initialize(tx); err != nil {
+				return err
+			}
+		}
+		_ = tx.Commit()
+	} else {
+		_ = tx.Rollback()
+	}
 	if err := reader.QueryRowContext(ctx, read).Scan(&recorded); err != nil || !hmac.Equal(recorded, proof) {
 		return errRuntimeAdmission
 	}

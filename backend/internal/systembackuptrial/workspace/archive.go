@@ -41,8 +41,8 @@ func ArchiveWithLayout(ctx context.Context, root *os.Root, dst io.Writer, limits
 	return archive(ctx, root, dst, limits, layout, nil)
 }
 
-func ArchiveFiltered(ctx context.Context, root *os.Root, dst io.Writer, limits Limits, include func(string) bool) (Report, error) {
-	return archive(ctx, root, dst, limits, "", include)
+func ArchiveFiltered(ctx context.Context, root *os.Root, dst io.Writer, limits Limits, layout Layout, include func(string) bool) (Report, error) {
+	return archive(ctx, root, dst, limits, layout, include)
 }
 
 func archive(ctx context.Context, root *os.Root, dst io.Writer, limits Limits, layout Layout, include func(string) bool) (Report, error) {
@@ -171,8 +171,8 @@ func RestoreWithLayout(ctx context.Context, root *os.Root, src io.Reader, limits
 
 // RestoreWithFileReadback verifies file contents before the caller applies
 // target-specific overlays to a quarantined workspace.
-func RestoreWithFileReadback(ctx context.Context, root *os.Root, src io.Reader, limits Limits, preserveOwner bool) (Report, error) {
-	return restore(ctx, root, src, limits, preserveOwner, "", true)
+func RestoreWithFileReadback(ctx context.Context, root *os.Root, src io.Reader, limits Limits, preserveOwner bool, layout Layout) (Report, error) {
+	return restore(ctx, root, src, limits, preserveOwner, layout, true)
 }
 
 func restore(ctx context.Context, root *os.Root, src io.Reader, limits Limits, preserveOwner bool, layout Layout, readBack bool) (Report, error) {

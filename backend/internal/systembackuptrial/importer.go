@@ -39,9 +39,12 @@ func (s *Service) importSocketReady() bool {
 }
 
 func (s *Service) handleImport(c *gin.Context) {
+	s.importDelivery(c, nil)
+}
+
+func (s *Service) importDelivery(c *gin.Context, pick *recoveryPick) {
 	c.Header("Cache-Control", "no-store")
-	if c.Request.Header.Get("Content-Type") != transferMediaType ||
-		c.Request.ContentLength <= 0 {
+	if pick == nil && (c.Request.Header.Get("Content-Type") != transferMediaType || c.Request.ContentLength <= 0) {
 		c.JSON(http.StatusBadRequest, gin.H{"code": "invalid_trial_artifact_package"})
 		return
 	}
@@ -75,12 +78,41 @@ func (s *Service) handleImport(c *gin.Context) {
 		s.checking = false
 		s.mu.Unlock()
 	}()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://trial-import/delivery", http.MaxBytesReader(c.Writer, c.Request.Body, limit))
+	var body io.Reader = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+	size := c.Request.ContentLength
+	if pick != nil {
+		if !s.recoveryConfigured(profile) {
+			c.AbortWithStatus(http.StatusNotFound)
+			return
+		}
+		st, err := s.loadOffsite(ctx, profile)
+		if err != nil || st.secret == nil || st.secret.ResourceVersion != pick.Revision {
+			c.JSON(409, gin.H{"code": "stale"})
+			return
+		}
+		store, err := st.config.store(nil)
+		if err != nil {
+			c.JSON(503, gin.H{"code": "configuration"})
+			return
+		}
+		stream, err := store.openRecovery(ctx, profile, *pick)
+		if err != nil {
+			if errors.Is(err, errTransfer) {
+				c.JSON(400, gin.H{"code": "invalid_trial_artifact_package"})
+			} else {
+				c.JSON(502, gin.H{"code": "version_unavailable"})
+			}
+			return
+		}
+		defer stream.Close()
+		body, size = stream, pick.Size
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://trial-import/delivery", body)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"code": "invalid_trial_artifact_package"})
 		return
 	}
-	req.ContentLength = c.Request.ContentLength
+	req.ContentLength = size
 	req.Header.Set("Content-Type", transferMediaType)
 	client := privateSocketClient(s.importSocket())
 	client.Timeout = profile.deliveryDeadline()
@@ -98,9 +130,12 @@ func (s *Service) handleImport(c *gin.Context) {
 	case http.StatusOK:
 		raw, err := io.ReadAll(io.LimitReader(response.Body, 4097))
 		var handoff deliveryHandoff
-		if err != nil || len(raw) > 4096 || json.Unmarshal(raw, &handoff) != nil || !handoff.valid(*environment.Profile) {
+		if err != nil || len(raw) > 4096 || json.Unmarshal(raw, &handoff) != nil || !handoff.valid(*environment.Profile) || (pick != nil && pick.ID != handoff.BackupID) {
 			c.JSON(http.StatusBadGateway, gin.H{"code": "trial_artifact_import_unavailable"})
 			return
+		}
+		if e := requestAudit(c); e != nil {
+			e.Object = handoff.BackupID
 		}
 		c.JSON(http.StatusOK, handoff)
 	default:
@@ -185,6 +220,51 @@ func artifactImporter(root *os.Root, profile trialEnvironment) http.Handler {
 		defer upload.Unlock()
 		if err := probeImporterWrite(root); err != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	// CM only mounts the archive read-only. This private receiver serializes
+	// removals with publication and derives every filename from a checked ID.
+	mux.HandleFunc("DELETE /delivery/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if profile.Side != "target" || !taskID.MatchString(id) || r.URL.RawQuery != "" || r.ContentLength != 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if !upload.TryLock() {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		defer upload.Unlock()
+		v := inspectImport(root, profile, id)
+		if v.Revision == "" || r.Header.Get("If-Match") != "\""+v.Revision+"\"" || v.check(r.Context(), root) != nil || inspectImport(root, profile, id).Revision != v.Revision {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		// Unpublish the receipt first. Roll back the renames on a staging
+		// error so a failed operation does not leave a partly published pair.
+		stage := ".remove-" + newID()
+		if err := root.Mkdir(stage, 0700); err != nil {
+			w.WriteHeader(500)
+			return
+		}
+		names := []string{id + ".receipt"}
+		for _, part := range v.parts {
+			names = append(names, part.Name)
+		}
+		for i, name := range names {
+			if err := root.Rename(name, stage+"/"+name); err != nil {
+				for j := i - 1; j >= 0; j-- {
+					_ = root.Rename(stage+"/"+names[j], names[j])
+				}
+				_ = root.Remove(stage)
+				w.WriteHeader(500)
+				return
+			}
+		}
+		if err := root.RemoveAll(stage); err != nil {
+			w.WriteHeader(500)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)

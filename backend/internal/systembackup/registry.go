@@ -41,7 +41,12 @@ func Registry() []ObjectPolicy {
 	out := []ObjectPolicy{
 		{"system_team_data_backup_jobs", "system_backup", "internal", "metadata_only", "reference_only"},
 		// Never carry retry payloads or per-run review records into another site.
+		{"trial_import_checks", "system_backup", "internal", "metadata_only", "reference_only"},
+		{"trial_backup_audit", "system_backup", "internal", "metadata_only", "reference_only"},
+		{"trial_archive_checks", "system_backup", "internal", "metadata_only", "reference_only"},
 		{"trial_backup_history", "system_backup", "secret", "metadata_only", "reference_only"},
+		{"trial_backup_retention", "system_backup", "internal", "metadata_only", "reference_only"},
+		{"trial_backup_schedules", "system_backup", "internal", "metadata_only", "reference_only"},
 		{"trial_restore_checks", "system_backup", "internal", "metadata_only", "reference_only"},
 	}
 	// Permanent browser-origin assignments, including deleted-instance

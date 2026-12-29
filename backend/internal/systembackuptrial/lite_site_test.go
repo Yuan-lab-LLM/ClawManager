@@ -33,10 +33,15 @@ func TestLiteTeamMemberWorkspaceKeepsSessionsAndRebuildsIdentity(t *testing.T) {
 	}
 	defer target.Close()
 	const location = "openclaw/user-1/instance-7"
-	for _, dir := range []string{"home/.openclaw/agents/main/sessions", "home/.openclaw/workspace", "home/.openclaw-redis-team"} {
+	for _, dir := range []string{"home/.openclaw/agents/main/sessions", "home/.openclaw/workspace", "home/.openclaw-redis-team", "home/.openclaw/npm/node_modules"} {
 		if err := source.MkdirAll(location+"/"+dir, 0755); err != nil {
 			t.Fatal(err)
 		}
+	}
+	const imageLink = location + "/home/.openclaw/npm/node_modules/openclaw"
+	const imagePath = "/usr/local/lib/node_modules/openclaw"
+	if err := source.Symlink(imagePath, imageLink); err != nil {
+		t.Fatal(err)
 	}
 	files := map[string]string{
 		"home/.openclaw/agents/main/sessions/session.jsonl": "portable session",
@@ -59,6 +64,11 @@ func TestLiteTeamMemberWorkspaceKeepsSessionsAndRebuildsIdentity(t *testing.T) {
 	if err := writeLiteWorkspaces(ctx, &archive, source, paths, map[string]bool{"7": true}); err != nil {
 		t.Fatal(err)
 	}
+	if err := walkLiteWorkspaces(ctx, bytes.NewReader(archive.Bytes()), paths, func(path string, r io.Reader) error {
+		return verifyLiveInstance(ctx, source, path, r, map[string]bool{"7": true})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	restore := func() error {
 		return walkLiteWorkspaces(ctx, bytes.NewReader(archive.Bytes()), paths, func(path string, r io.Reader) error {
 			return writeLiteWorkspace(ctx, target, path, r, member)
@@ -77,6 +87,9 @@ func TestLiteTeamMemberWorkspaceKeepsSessionsAndRebuildsIdentity(t *testing.T) {
 	}
 	if _, err := target.Lstat(location + "/home/.openclaw-redis-team"); !os.IsNotExist(err) {
 		t.Fatalf("source runtime credentials appeared in the target: %v", err)
+	}
+	if got, err := target.Readlink(imageLink); err != nil || got != imagePath {
+		t.Fatalf("image link: %q, %v", got, err)
 	}
 	if err := target.WriteFile(location+"/home/.openclaw/agents/main/sessions/session.jsonl", []byte("changed"), 0644); err != nil {
 		t.Fatal(err)
@@ -150,6 +163,47 @@ func TestLiteWorkspaceInventoryAtSiteScale(t *testing.T) {
 	table.Rows[0]["instance_mode"] = domain.Text("pro")
 	if _, err := liteWorkspacePaths(snapshot); err == nil {
 		t.Fatal("a Pro instance was accepted by a Lite archive")
+	}
+}
+
+func TestProbeLiteParents(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux workspace publication")
+	}
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	paths := []string{"hermes/user-1/instance-2", "hermes/user-1/instance-3", "opencode/user-4/instance-5"}
+	if err := root.MkdirAll(paths[0], 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile(paths[0]+"/existing", []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := probeLiteParents(t.Context(), root, paths); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := root.ReadFile(paths[0] + "/existing"); err != nil || string(b) != "keep" {
+		t.Fatal("modified existing workspace")
+	}
+	for _, dir := range []string{".", "hermes/user-1"} {
+		items, err := os.ReadDir(filepath.Join(root.Name(), dir))
+		if err != nil || len(items) != 1 {
+			t.Fatal("publication probe left files", dir, err)
+		}
+	}
+	if err := root.Symlink("hermes", "opencode"); err != nil {
+		t.Fatal(err)
+	}
+	if err := probeLiteParents(t.Context(), root, paths); err == nil {
+		t.Fatal("unsafe publication parent accepted")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if probeLiteParents(ctx, root, paths) != context.Canceled {
+		t.Fatal("cancellation ignored")
 	}
 }
 
@@ -288,6 +342,17 @@ func TestLiteSiteDeliverySingleFileRoundTrip(t *testing.T) {
 	}
 	if got, err := os.ReadFile(filepath.Join(root.Name(), receipt.Name)); err != nil || !bytes.Equal(got, files) {
 		t.Fatalf("workspace part: %q %v", got, err)
+	}
+	s := New(func(string) string { return root.Name() })
+	e := historyEntry{Bytes: index.Size + receipt.Size, Digest: index.SHA256, LiteDigest: receipt.SHA256}
+	var streamed bytes.Buffer
+	if err := s.streamDelivery(ctx, profile, id, &e, func(size int64, write func(io.Writer) error) error {
+		if size != int64(delivery.Len()) {
+			t.Fatalf("unexpected Lite tar length %d", size)
+		}
+		return write(&streamed)
+	}); err != nil || !bytes.Equal(delivery.Bytes(), streamed.Bytes()) {
+		t.Fatalf("streamed Lite delivery mismatch: %v", err)
 	}
 	bad := bytes.Replace(bytes.Clone(delivery.Bytes()), files, []byte("corrupt Lite workspace"), 1)
 	if _, err := receiveDelivery(ctx, root, profile, bytes.NewReader(bad)); err == nil {

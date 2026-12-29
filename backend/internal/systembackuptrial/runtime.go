@@ -3,7 +3,9 @@ package systembackuptrial
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -218,6 +220,8 @@ func (s *Service) InitializeRuntime(ctx context.Context, cfg *config.Config, bac
 		proofRoot += "\x00skill-hub:" + profile.Target.SkillHubClaim
 	}
 	proof := runtimeAdmissionProof(key, backupID, a.Receipt.SHA256, runtimeDatabase, uuid, placement.Namespace, placement.StorageClass, proofRoot)
+	firstAdmission := false
+	var reuse gatewayReuse
 	session, err := db.InitializeVerifiedTrialRuntime(ctx, pool, runtimeDatabase, uuid, func() error {
 		return admitTrialRuntime(ctx, reader, pool, proofVolume, proof, func() error {
 			if err := domain.VerifyRestoredTrial(ctx, reader, target, snapshot, placement); err != nil {
@@ -252,6 +256,17 @@ func (s *Service) InitializeRuntime(ctx context.Context, cfg *config.Config, bac
 				return verifyWorkspaceFiles(ctx, root, *m.Workspace, bundle.workspace)
 			}
 			return items.apply(ctx, "verify")
+		}, func(tx *sql.Tx) error {
+			firstAdmission = true
+			if s.value("GATEWAY_REUSE") == "" {
+				return nil
+			}
+			if m.Lite == nil || profileErr != nil || profile.Side != "target" {
+				return errGatewayReuse
+			}
+			var reuseErr error
+			reuse, reuseErr = s.prepareGatewayReuse(ctx, tx, target, backupID, profile.Target, &cfg.Runtime, domain.HasTrialAIGateway(snapshot))
+			return reuseErr
 		})
 	})
 	if err != nil {
@@ -290,13 +305,29 @@ func (s *Service) InitializeRuntime(ctx context.Context, cfg *config.Config, bac
 	}
 	// Expose a separate, non-secret identifier for browser-side verification
 	// records. A new activation of the same package gets its own identifier.
+	s.runtimeResultID = runtimeResultID(proof, s.env(runtimeActivationHash))
+	if !firstAdmission && m.Lite != nil && profileErr == nil && profile.Side == "target" {
+		s.repairTrialGateways(ctx, pool, root, profile.Target, cfg.Runtime, snapshot)
+	}
+	if firstAdmission && profileErr == nil && profile.Side == "target" {
+		if reuse.models > 0 {
+			log.Printf("trial gateway: imported %d approved target models", reuse.models)
+		}
+		if len(reuse.previous) != 0 {
+			reuse.refresh(ctx, pool, root, snapshot)
+		}
+		s.bootstrapRestoredPools(ctx, session, profile.Target, cfg.Runtime, snapshot)
+	}
+	adopted = true
+	return session, nil
+}
+
+func runtimeResultID(proof []byte, activation string) string {
 	resultHash := sha256.New()
 	resultHash.Write([]byte("clawmanager.trial-result.v1\x00"))
 	resultHash.Write(proof)
-	resultHash.Write([]byte(s.env(runtimeActivationHash)))
-	s.runtimeResultID = hex.EncodeToString(resultHash.Sum(nil))
-	adopted = true
-	return session, nil
+	resultHash.Write([]byte(activation))
+	return hex.EncodeToString(resultHash.Sum(nil))
 }
 
 func prepareRuntimePlacement(cfg *config.Config, namespace, storageClass string) (domain.Placement, error) {

@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -140,6 +141,15 @@ func verifyEmbeddedMigrationsApplied(session db.Session) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	return VerifyEmbeddedMigrations(ctx, pool)
+}
+
+// ErrOfflineMigration means at least one embedded SQL migration is absent.
+var ErrOfflineMigration = errors.New("gated application requires offline migration")
+
+// VerifyEmbeddedMigrations is shared by the restore preflight and runtime
+// admission. The caller verifies the database identity and supplies a reader.
+func VerifyEmbeddedMigrations(ctx context.Context, pool *sql.DB) error {
 	rows, e := pool.QueryContext(ctx, "SELECT filename FROM schema_migrations")
 	if e != nil {
 		return e
@@ -158,13 +168,17 @@ func verifyEmbeddedMigrationsApplied(session db.Session) error {
 	if e != nil {
 		return e
 	}
+	return verifyMigrationNames(applied)
+}
+
+func verifyMigrationNames(applied map[string]bool) error {
 	entries, e := embeddedMigrations.ReadDir("migrations")
 	if e != nil {
 		return e
 	}
 	for _, entry := range entries {
 		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".sql") && !applied[entry.Name()] {
-			return fmt.Errorf("gated application requires offline migration: %s", entry.Name())
+			return fmt.Errorf("%w: %s", ErrOfflineMigration, entry.Name())
 		}
 	}
 	return nil

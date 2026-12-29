@@ -116,7 +116,7 @@ func ensureTrialKey(ctx context.Context, p trialEnvironment, resources trialPrep
 	if !validTrialKeyMarker(current) {
 		return nil, errors.New("trial preparation stored key no longer matches its binding")
 	}
-	if p.Side == "target" && p.Source.Cluster == p.Target.Cluster && current.Annotations[trialKeyDigest] == "" {
+	if p.Side == "target" && !p.DeferredTarget && p.Source.Cluster == p.Target.Cluster && current.Annotations[trialKeyDigest] == "" {
 		source, err := ownedTrialSecret(ctx, resources.Secrets(p.Source.Namespace), p.Source.Namespace, p.Source.KeySecret, "key")
 		if err != nil || len(source.Data["key"]) != 64 || !validTrialKeyMarker(source) || (len(sealed) > 0 && !bytes.Equal(sealed, source.Data["key"])) {
 			return nil, errors.New("trial preparation source and target key binding mismatch")

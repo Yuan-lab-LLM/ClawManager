@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"slices"
 
 	"time"
 
@@ -21,8 +22,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func (s *Service) Register(api *gin.RouterGroup, users repository.UserRepository) {
-	api.GET("/admin/system-backup/trial/backups/:id/delivery", s.handleTicketedDownload)
+func trialAdminGroup(api *gin.RouterGroup, users repository.UserRepository) *gin.RouterGroup {
 	admin := api.Group("/admin/system-backup/trial")
 	admin.Use(middleware.Auth(), middleware.SetUserInfo(users), middleware.NewAdminAuth(users), func(c *gin.Context) {
 		user := middleware.GetCurrentUser(c)
@@ -30,16 +30,49 @@ func (s *Service) Register(api *gin.RouterGroup, users repository.UserRepository
 			c.AbortWithStatus(http.StatusForbidden)
 		}
 	})
+	return admin
+}
+
+func (s *Service) Register(api *gin.RouterGroup, users repository.UserRepository) {
+	api.GET("/admin/system-backup/trial/backups/:id/delivery", s.handleTicketedDownload)
+	admin := trialAdminGroup(api, users)
+	admin.GET("/archives/:id/resume", s.archiveAction(""))
+	admin.POST("/archives/:id/check", s.audited("archive_check", s.archiveAction("resume-check")))
+	admin.POST("/archives/:id/resume", s.audited("archive_resume", s.archiveAction("resume-apply")))
+	admin.POST("/archives/:id/cleanup", s.audited("archive_cleanup", s.submitCleanup))
+	admin.Use(s.guardResume)
 	admin.GET("/readiness", func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
 		c.JSON(http.StatusOK, s.readiness(c.Request.Context()))
 	})
+	admin.GET("/environment/discovery", s.discoverSource)
+	admin.GET("/offsite", s.offsiteSettings)
+	admin.GET("/offsite/retention", s.manageRemotePolicy)
+	admin.POST("/offsite/retention/preview", s.manageRemotePolicy)
+	admin.PUT("/offsite/retention", s.audited("offsite_retention", s.manageRemotePolicy))
+	admin.GET("/offsite/backups", s.listRecoveryObjects)
+	admin.POST("/offsite/import", s.audited("offsite_import", s.importRecoveryObject))
+	admin.POST("/offsite/test", s.audited("offsite_test", s.offsiteSettings))
+	admin.PUT("/offsite", s.audited("offsite_save", s.offsiteSettings))
+	admin.GET("/retention", s.retention)
+	admin.PUT("/retention", s.audited("retention", s.retention))
+	admin.POST("/retention/preview", s.previewRetention)
+	admin.POST("/retention/cleanup", s.audited("cleanup", s.cleanupRetention))
+	admin.GET("/verification", s.verification)
+	admin.PUT("/verification", s.audited("verification_plan", s.verification))
+	admin.POST("/verification/run", s.audited("verify_all", s.verifyNow))
+	admin.GET("/schedule", s.schedule)
+	admin.PUT("/schedule", s.audited("schedule", s.schedule))
+	admin.GET("/overview", s.overview)
+	admin.GET("/alerts", s.alerts)
+	admin.GET("/audit", s.auditHistory)
 	admin.GET("/history", s.history)
 	admin.GET("/history/:id", s.history)
-	admin.POST("/history/:id/verify", s.history)
-	admin.PUT("/history/:id", s.editHistory)
-	admin.DELETE("/history/:id", s.deleteArchive)
-	admin.POST("/history/:id/retry", s.retryBackup)
+	admin.POST("/history/:id/verify", s.audited("verify", s.history))
+	admin.PUT("/history/:id", s.audited("edit", s.editHistory))
+	admin.PUT("/history/:id/lock", s.audited("lock", s.lockArchive))
+	admin.DELETE("/history/:id", s.audited("delete", s.deleteArchive))
+	admin.POST("/history/:id/retry", s.audited("retry", s.retryBackup))
 	admin.GET("/task", func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
 		s.mu.Lock()
@@ -48,20 +81,24 @@ func (s *Service) Register(api *gin.RouterGroup, users repository.UserRepository
 		c.JSON(http.StatusOK, gin.H{"task": task})
 	})
 	admin.POST("/environment/prepare", s.handlePrepareEnvironment)
-	admin.POST("/environment/reset-restore", s.handleResetRestore)
+	admin.POST("/environment/reset-restore", s.audited("reset_restore", s.handleResetRestore))
 	admin.GET("/backup-options", s.handleBackupOptions)
 	admin.GET("/backup-history", s.handleBackupHistory)
 	admin.GET("/backup-native-history/:runtime", s.handleBackupNativeHistory)
 	admin.GET("/backup-workspaces", s.handleBackupWorkspaces)
-	admin.POST("/teams/backups", s.handleTeamBackup)
-	admin.GET("/backups/:id/transfer", s.handleExport)
+	admin.POST("/teams/backups", s.audited("backup", s.handleTeamBackup))
+	admin.GET("/backups/:id/transfer", s.audited("download", s.handleExport))
 	admin.POST("/backups/:id/transfer-ticket", s.handleDownloadTicket)
-	admin.POST("/artifacts/import", s.handleImport)
+	admin.GET("/archives", s.archiveHistory)
+	admin.GET("/imports", s.listImports)
+	admin.POST("/imports/:id/verify", s.audited("verify_import", s.manageImport))
+	admin.DELETE("/imports/:id", s.audited("delete_import", s.manageImport))
+	admin.POST("/artifacts/import", s.audited("import", s.handleImport))
 	admin.POST("/backups/preview", s.handleBackupRequest(true))
-	admin.POST("/backups", s.handleBackupRequest(false))
+	admin.POST("/backups", s.audited("backup", s.handleBackupRequest(false)))
 	admin.POST("/backups/:id/preflight", s.handleRestorePreflight)
-	admin.POST("/backups/:id/activate-runtime", s.handleActivateRuntime)
-	admin.POST("/backups/:id/restore", func(c *gin.Context) {
+	admin.POST("/backups/:id/activate-runtime", s.audited("activate", s.handleActivateRuntime))
+	admin.POST("/backups/:id/restore", s.audited("restore", func(c *gin.Context) {
 		id := c.Param("id")
 		if !taskID.MatchString(id) {
 			c.JSON(http.StatusBadRequest, gin.H{"code": "invalid_backup_id"})
@@ -82,38 +119,65 @@ func (s *Service) Register(api *gin.RouterGroup, users repository.UserRepository
 			return
 		}
 		s.start(c, Task{BackupID: id, expectedCiphertextSHA256: query.Get("expected_ciphertext_sha256")}, s.restore)
-	})
+	}))
 }
 
 func (s *Service) start(c *gin.Context, task Task, run func(context.Context, *Task) error) {
-	task.placement = s.placementID()
+	if user := middleware.GetCurrentUser(c); user != nil {
+		task.Actor = user.ID
+	}
+	accepted, code := s.enqueue(task, run)
+	switch code {
+	case "trial_task_running":
+		c.JSON(http.StatusConflict, gin.H{"code": code})
+	case "":
+		if e := requestAudit(c); e != nil {
+			e.Result = "delegated"
+		}
+		c.JSON(http.StatusAccepted, accepted)
+	default:
+		c.JSON(http.StatusServiceUnavailable, gin.H{"code": code})
+	}
+}
+
+// Both manual and scheduled work use the same exclusion and history path.
+func (s *Service) enqueue(task Task, run func(context.Context, *Task) error) (Task, string) {
+	profile, profileErr := s.environmentProfile()
+	if profileErr == nil {
+		task.placement = profilePlacementID(profile)
+	}
 	task.Started = time.Now().UnixMilli()
 	task.Kind = "backup"
+	task.LiveWorkspace = task.Scheduled != 0 || task.LiveWorkspace
 	if task.BackupID != "" {
 		task.Kind = "restore"
 	} else if task.Operation != "" {
 		task.Kind = task.Operation
 	}
-	if user := middleware.GetCurrentUser(c); user != nil {
-		task.Actor = user.ID
-	}
 	s.mu.Lock()
 	if s.checking || (s.task != nil && s.task.Status == "running") {
 		s.mu.Unlock()
-		c.JSON(http.StatusConflict, gin.H{"code": "trial_task_running"})
-		return
+		return Task{}, "trial_task_running"
 	}
-	task.ID, task.Status, task.Stage = newID(), "running", "prepare"
+	if task.ID == "" {
+		task.ID = newID()
+	}
+	task.Status, task.Stage = "running", "prepare"
 	s.publishLocked(task)
 	s.mu.Unlock()
+	// Seal once before the first durable checkpoint. Never expose the selection in task polling.
+	if task.Kind == "backup" && len(task.retryRequest) > 0 && task.placement != "" && s.db != nil {
+		task.retryPayload, _ = s.sealRetry(task)
+		task.retryRequest = nil
+	}
 	if err := s.record(task); err != nil {
 		task.Status, task.Error, task.Finished, task.HistoryError = "failed", "history_unavailable", time.Now().UnixMilli(), true
 		s.mu.Lock()
 		s.publishLocked(task)
 		s.mu.Unlock()
-		c.JSON(http.StatusServiceUnavailable, gin.H{"code": "history_unavailable"})
-		return
+		return Task{}, "history_unavailable"
 	}
+	s.auditTask(task)
 	go func(task Task) {
 		deadline := 10 * time.Minute
 		if profile, err := s.environmentProfile(); err == nil && profile.Source.LiteSiteSnapshotUID != "" {
@@ -125,23 +189,40 @@ func (s *Service) start(c *gin.Context, task Task, run func(context.Context, *Ta
 			task.Status, task.Error = "failed", category(err)
 		} else {
 			task.Status, task.Stage = "succeeded", "done"
+			if task.Kind == "backup" && task.Readback && profile.Side == "source" && profile.Source.OffsiteSecret != "" {
+				lookup, stop := context.WithTimeout(context.Background(), 10*time.Second)
+				store, err := s.configuredOffsite(lookup, profile, nil)
+				stop()
+				// Only an explicitly unconfigured managed Secret means local-only.
+				// An unreadable configuration must still protect the local copy.
+				if err != nil || store.client != nil {
+					task.Offsite = &offsiteCopy{Status: "pending", Binding: offsiteBinding(profile), Destination: store.destination}
+				}
+			}
 		}
 		task.Finished = time.Now().UnixMilli()
-		s.publish(task)
+		saved := s.publish(task)
+		s.auditTask(task)
+		if saved && eligibleForRetention(historySummary(task), allBackups) {
+			s.afterBackup(task)
+		}
 	}(task)
-	c.JSON(http.StatusAccepted, task)
+	return task, ""
 }
 
-func (s *Service) publish(task Task) {
+func (s *Service) publish(task Task) bool {
 	task.HistoryError = s.record(task) != nil
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.publishLocked(task)
+	return !task.HistoryError
 }
 
 func (s *Service) publishLocked(task Task) {
 	task.retryRequest = nil
+	task.retryPayload = nil
 	task.Counts = maps.Clone(task.Counts)
+	task.Checks = slices.Clone(task.Checks)
 	s.task = &task
 }
 
@@ -194,6 +275,9 @@ func (s *Service) backup(ctx context.Context, task *Task) error {
 	}
 	profile, profileErr := s.environmentProfile()
 	liteRegistered := profileErr == nil && profile.Side == "source" && profile.Source.LiteSiteSnapshotUID != ""
+	if task.LiveWorkspace && (!liteRegistered || retryFingerprint(profile) != task.retryProfile || selected != nil || task.BackupMode != "all") {
+		return errScheduleReadiness
+	}
 	liteSelected := task.selection != nil && task.selection.LiteSite
 	if liteSelected && !liteRegistered {
 		return domain.ErrTrialScope
@@ -389,7 +473,8 @@ func (s *Service) backup(ctx context.Context, task *Task) error {
 }
 
 func (s *Service) restore(ctx context.Context, task *Task) error {
-	if profile, err := s.environmentProfile(); err == nil {
+	profile, profileErr := s.environmentProfile()
+	if profileErr == nil {
 		if s.runtimeAdmitted(profile) {
 			return domain.ErrTrialResetActive
 		}
@@ -420,6 +505,9 @@ func (s *Service) restore(ctx context.Context, task *Task) error {
 		if err != nil || profile.Side != "target" || profile.Source.LiteSiteSnapshotUID == "" {
 			return domain.ErrIsolation
 		}
+		if err := s.checkLitePublication(ctx, source); err != nil {
+			return err
+		}
 	}
 	targets, err := s.restoreContentTargets(ctx, bundle)
 	if err != nil {
@@ -449,7 +537,7 @@ func (s *Service) restore(ctx context.Context, task *Task) error {
 		return err
 	}
 	defer db.Close()
-	reader, readDatabase, err := s.database("RESTORE_READ")
+	reader, readDatabase, err := s.checkedRestoreReader(ctx, profile.Target)
 	if err != nil {
 		return err
 	}
@@ -463,9 +551,6 @@ func (s *Service) restore(ctx context.Context, task *Task) error {
 		}
 		return nil
 	}}
-	if err := domain.CheckTrialTargetReader(ctx, reader, target); err != nil {
-		return err
-	}
 	if m.SkillHub != nil {
 		root, err := s.openSkillHubTarget()
 		if err != nil {
@@ -505,7 +590,7 @@ func (s *Service) restore(ctx context.Context, task *Task) error {
 	if m.Lite != nil {
 		task.BackupMode, task.Stage = "lite_site", "restore_workspace_files"
 		s.publish(*task)
-		return s.restoreLiteWorkspaces(ctx, task, task.BackupID, database, bundle, nil)
+		return s.finishRestore(ctx, task, reader, target, bundle, placement, nil)
 	}
 	if sessions != nil {
 		task.Stage = "restore_hermes_history"
@@ -543,7 +628,32 @@ func (s *Service) restore(ctx context.Context, task *Task) error {
 		}
 		task.InstanceContents = m.contentReceipts()
 	}
-	return nil
+	if sessions != nil {
+		if err := s.verifyPart(task, "session_history", func() error {
+			if err := targets.history.run(ctx, "verify", *sessions, bundle.history); err != nil {
+				if m.NativeHistory != nil {
+					return errNativeHistory
+				}
+				return errHistory
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	if m.Workspace != nil {
+		if err := s.verifyPart(task, "workspace_files", func() error {
+			return verifyWorkspaceFiles(ctx, targets.workspace, *m.Workspace, bundle.workspace)
+		}); err != nil {
+			return err
+		}
+	}
+	if len(items) != 0 {
+		if err := s.verifyPart(task, "instance_contents", func() error { return items.apply(ctx, "verify") }); err != nil {
+			return err
+		}
+	}
+	return s.finishRestore(ctx, task, reader, target, bundle, placement, nil)
 }
 
 func (s *Service) captureBackupRecords(ctx context.Context, task *Task, source *sql.DB, database, uuid string, selected *domain.TrialScope, catalogs domain.TrialCatalogContent, claims []domain.TrialInstancePVC, pro *registeredProWorkspace, preview bool) (snapshot domain.Snapshot, teams []teamArchive, err error) {

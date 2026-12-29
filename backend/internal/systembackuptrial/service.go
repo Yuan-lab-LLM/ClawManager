@@ -51,9 +51,14 @@ type WorkspaceProgress struct {
 }
 
 type Task struct {
-	ArchiveDeleted           bool   `json:"archive_deleted,omitempty"`
-	RetryOf                  string `json:"retry_of,omitempty"`
+	Offsite                  *offsiteCopy   `json:"offsite,omitempty"`
+	Checks                   []restoreCheck `json:"restore_checks,omitempty"`
+	LiveWorkspace            bool           `json:"live_workspace,omitempty"`
+	Scheduled                int64          `json:"scheduled_ms,omitempty"`
+	ArchiveDeleted           bool           `json:"archive_deleted,omitempty"`
+	RetryOf                  string         `json:"retry_of,omitempty"`
 	retryRequest             []byte
+	retryPayload             []byte
 	retryProfile             string
 	Progress                 WorkspaceProgress `json:"progress"`
 	Kind                     string            `json:"kind,omitempty"`
@@ -85,6 +90,9 @@ type Task struct {
 }
 
 type Readiness struct {
+	RecoveryStore   bool                    `json:"recovery_store,omitempty"`
+	SetupAvailable  bool                    `json:"setup_available,omitempty"`
+	ArchiveHistory  bool                    `json:"archive_history,omitempty"`
 	RuntimeAdmitted bool                    `json:"runtime_admitted,omitempty"`
 	Missing         []string                `json:"missing"`
 	RestoreMissing  []string                `json:"restore_missing"`
@@ -95,6 +103,8 @@ type Readiness struct {
 }
 
 type Service struct {
+	offsiteSecrets      func(string) (offsiteSecrets, error)
+	resumeMu            sync.RWMutex
 	db                  *sql.DB
 	env                 func(string) string
 	instanceProfile     *trialEnvironment
@@ -112,6 +122,9 @@ type Service struct {
 	task                *Task
 	checking            bool
 	downloadTickets     map[string]trialDownloadTicket
+	retentionMu         sync.Mutex
+	checkFileMu         sync.Mutex
+	archiveMu           sync.RWMutex
 }
 
 func (s *Service) SetDatabase(db *sql.DB) { s.db = db }
@@ -212,6 +225,22 @@ func (s *Service) key() ([]byte, error) {
 	if err != nil || len(key) != 32 {
 		clear(key)
 		return nil, errConfig
+	}
+	if s.value("ENVIRONMENT_PROFILE_FILE") != "" || s.instanceProfile != nil {
+		profile, err := s.environmentProfile()
+		if err != nil {
+			clear(key)
+			return nil, err
+		}
+		if profile.DeferredTarget {
+			defer clear(key)
+			// Separate the two archive formats even if a handoff is rewritten
+			// or the same master key was provisioned in another environment.
+			mac := hmac.New(sha256.New, key)
+			ref := deliveryPlacement(profile.Source)
+			mac.Write([]byte(deferredHandoffKind + "\x00" + ref.Cluster + "\x00" + ref.Namespace + "\x00" + ref.ArtifactClaim))
+			return mac.Sum(nil), nil
+		}
 	}
 	return key, nil
 }
@@ -637,8 +666,10 @@ func (s *Service) reportRestoreSettings(details *readinessDetails) []string {
 
 func (s *Service) readiness(ctx context.Context) Readiness {
 	environment := s.environment(ctx, false)
-	result := Readiness{Environment: &environment}
+	result := Readiness{Environment: &environment, SetupAvailable: environment.State == "unregistered" && s.canDiscover()}
 	if environment.Profile != nil {
+		result.RecoveryStore = environment.Profile.Side == "target" && s.recoveryConfigured(*environment.Profile)
+		result.ArchiveHistory = environment.Profile.Side == "target" && environment.Profile.Target.RuntimeActivation != nil && s.hasArchiveCatalog()
 		result.RuntimeAdmitted = s.runtimeAdmitted(*environment.Profile)
 		result.ResetPending = errors.Is(s.checkTrialTargetReset(*environment.Profile), errTrialResetPending)
 		result.Details = newReadinessDetails(environment.Profile.Side)
@@ -796,13 +827,18 @@ func (s *Service) reportRestoreDatabase(ctx context.Context, details *readinessD
 		}
 	}
 	if len(missing) == 0 {
+		var reason string
 		if err := domain.CheckTrialRestoreSchema(ctx, reader); err != nil {
-			reason := "restore_target_" + category(err)
-			missing = append(missing, reason)
-			details.result("target_schema", reason)
-		} else {
-			details.result("target_schema", "")
+			reason = "restore_target_" + category(err)
+		} else if profile, err := s.environmentProfile(); err == nil && profile.Side == "target" {
+			if err := checkRuntimeMigrations(ctx, reader, profile.Target); err != nil {
+				reason = category(err)
+			}
 		}
+		if reason != "" {
+			missing = append(missing, reason)
+		}
+		details.result("target_schema", reason)
 	}
 	if details != nil && writerAccount != "" && ctx.Err() == nil {
 		if err := domain.CheckTrialRuntimeWriter(ctx, writer, target); err != nil {
@@ -816,6 +852,16 @@ func (s *Service) reportRestoreDatabase(ctx context.Context, details *readinessD
 
 func category(err error) string {
 	switch {
+	case errors.Is(err, errRestoreMigrations):
+		return "restore_target_migrations"
+	case errors.Is(err, errRestoreMigrationRead):
+		return "restore_target_migrations_unavailable"
+	case errors.Is(err, errLiveWorkspace):
+		return "schedule_workspace_unavailable"
+	case errors.Is(err, errLiveChanged):
+		return "schedule_workspace_changed"
+	case errors.Is(err, errScheduleReadiness):
+		return "schedule_not_ready"
 	case errors.Is(err, errSkillHubPackages):
 		return "skill_hub_packages"
 	case errors.Is(err, errSkillHubTarget):

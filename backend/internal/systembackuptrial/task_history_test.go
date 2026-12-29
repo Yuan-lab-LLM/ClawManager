@@ -182,6 +182,26 @@ func TestTrialHistoryMySQL(t *testing.T) {
 	check(true, 1)
 	s.runtimeResultID = strings.Repeat("c", 64)
 	check(true, 0)
+
+	// Exercise the JSON lease and retry against the real MySQL history schema.
+	s.env = func(string) string { return "" }
+	p := *s.instanceProfile
+	p.Source.OffsiteSecret = "offsite"
+	queuedID := newID()
+	queued := Task{ID: queuedID, BackupID: queuedID, placement: profilePlacementID(p), Kind: "backup", Status: "succeeded", Readback: true, Started: 12, Finished: 13,
+		Offsite: &offsiteCopy{Status: "pending", Binding: offsiteBinding(p)}}
+	if err := s.record(queued); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.copyNext(ctx, p, nil); err != nil {
+		t.Fatal(err)
+	}
+	var saved []byte
+	var recorded historyEntry
+	if err := db.QueryRow("SELECT summary FROM trial_backup_history WHERE task_id=?", queuedID).Scan(&saved); err != nil ||
+		json.Unmarshal(saved, &recorded) != nil || recorded.Status != "succeeded" || recorded.Offsite == nil || recorded.Offsite.Status != "failed" || recorded.Offsite.RetryAfter <= 0 {
+		t.Fatalf("missing durable offsite retry: %v", err)
+	}
 }
 
 func TestPreviewLinkedRowsAndLimits(t *testing.T) {
@@ -195,6 +215,35 @@ func TestPreviewLinkedRowsAndLimits(t *testing.T) {
 	selected.summarize(snapshot, &domain.TrialScope{UserIDs: []int64{1}, Instances: []domain.TrialInstanceChoice{{ID: 71, UserID: 1}}})
 	if all.Counts["users"] != 16 || len(all.Linked) != 0 || selected.Linked["users"] != 15 || len(selected.LinkedIDs["users"]) != 10 || selected.LinkedIDs["users"][0] != 2 || selected.Linked["instances"] != 1 || selected.LinkedIDs["instances"][0] != 72 {
 		t.Fatal(all, selected)
+	}
+}
+
+func TestRestoreWorkspaceVerificationHasIndependentProgress(t *testing.T) {
+	s := &Service{}
+	task := Task{Status: "running"}
+	write := s.restoreWorkspacePass(&task, "restore_workspace_files", 2, func(string, io.Reader) error { return nil })
+	for _, path := range []string{"instance-8", "instance-9"} {
+		if err := write(path, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s.task.Progress.Completed != 2 {
+		t.Fatal(s.task.Progress)
+	}
+	verify := s.restoreWorkspacePass(&task, "verify_workspace_files", 2, func(path string, _ io.Reader) error {
+		if path == "instance-9" {
+			return errReadback
+		}
+		return nil
+	})
+	if s.task.Stage != "verify_workspace_files" || s.task.Progress.Completed != 0 || s.task.Progress.Total != 2 {
+		t.Fatal(s.task)
+	}
+	if err := verify("instance-8", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := verify("instance-9", nil); err != errReadback || task.Progress.Completed != 1 || task.Progress.Instance != "9" {
+		t.Fatal(task.Progress, err)
 	}
 }
 

@@ -45,6 +45,8 @@ type runtimeRestoreTeam struct {
 // It contains navigation metadata only, with no transcripts or access tokens.
 func (s *Service) RegisterRuntimeResult(api *gin.RouterGroup, users repository.UserRepository, backupID string) {
 	s.registerAcceptance(api, users, backupID)
+	api.GET("/trial-runtime/archive-ready", s.archiveReady)
+	s.registerReprepare(trialAdminGroup(api, users), backupID, s.checkReprepareIdle)
 	api.GET("/trial-runtime/result", middleware.Auth(), middleware.SetUserInfo(users), func(c *gin.Context) {
 		user := middleware.GetCurrentUser(c)
 		if user == nil || !user.IsActive {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"reflect"
 	"regexp"
 	"strings"
 	"time"
@@ -25,44 +26,49 @@ var trialImage = regexp.MustCompile(`^[a-z0-9][a-z0-9./:_-]{0,254}@sha256:[a-f0-
 var trialJobUID = regexp.MustCompile(`^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$`)
 
 type trialEnvironment struct {
-	Revision string                   `json:"revision"`
-	Side     string                   `json:"side"`
-	Source   trialPlacement           `json:"source"`
-	Target   trialPlacement           `json:"target"`
-	Job      *trialJob                `json:"prepare_job,omitempty"`
-	Contents []trialInstancePlacement `json:"instance_contents,omitempty"`
+	DeferredTarget bool                     `json:"deferred_target,omitempty"`
+	Revision       string                   `json:"revision"`
+	Side           string                   `json:"side"`
+	Source         trialPlacement           `json:"source"`
+	Target         trialPlacement           `json:"target"`
+	Job            *trialJob                `json:"prepare_job,omitempty"`
+	Contents       []trialInstancePlacement `json:"instance_contents,omitempty"`
 }
 
 type trialPlacement struct {
-	LiteSiteSnapshotUID   string                  `json:"lite_site_snapshot_uid,omitempty"`
-	Cluster               string                  `json:"cluster"`
-	Namespace             string                  `json:"namespace"`
-	Image                 string                  `json:"image"`
-	ServiceAccount        string                  `json:"service_account"`
-	ArtifactClaim         string                  `json:"artifact_claim"`
-	ArtifactStorageClass  string                  `json:"artifact_storage_class,omitempty"`
-	WorkspaceClaim        string                  `json:"workspace_claim,omitempty"`
-	WorkspaceStorageClass string                  `json:"workspace_storage_class,omitempty"`
-	InstanceStorageClass  string                  `json:"instance_storage_class,omitempty"`
-	KeySecret             string                  `json:"key_secret"`
-	SourceReadSecret      string                  `json:"source_read_secret,omitempty"`
-	RestoreWriteSecret    string                  `json:"restore_write_secret,omitempty"`
-	RestoreReadSecret     string                  `json:"restore_read_secret,omitempty"`
-	RuntimeSecret         string                  `json:"runtime_secret,omitempty"`
-	RuntimeActivation     *trialRuntimeDeployment `json:"runtime_activation,omitempty"`
-	HermesHistory         *trialHermesPlacement   `json:"hermes_history,omitempty"`
-	NativeHistory         *trialNativePlacement   `json:"native_history,omitempty"`
-	WorkspaceFiles        *workspaceSource        `json:"workspace_files,omitempty"`
-	TeamBackup            *teamBackupSource       `json:"team_backup,omitempty"`
-	TeamBackups           []teamBackupSource      `json:"team_backups,omitempty"`
-	AIGatewayBackup       bool                    `json:"ai_gateway_backup,omitempty"`
-	SkillHubBackup        bool                    `json:"skill_hub_backup,omitempty"`
-	ResourcesBackup       bool                    `json:"resources_backup,omitempty"`
-	OpenClawConfigBackup  bool                    `json:"openclaw_config_backup,omitempty"`
-	SiteSettingsBackup    bool                    `json:"site_settings_backup,omitempty"`
-	SkillHubClaim         string                  `json:"skill_hub_claim,omitempty"`
-	TeamRedisSecret       string                  `json:"team_redis_secret,omitempty"`
-	TeamManagerService    string                  `json:"team_manager_service,omitempty"`
+	OffsiteEndpoint        string                  `json:"offsite_endpoint,omitempty"`
+	OffsiteSecret          string                  `json:"offsite_secret,omitempty"`
+	ScheduleWorkspaceClaim string                  `json:"schedule_workspace_claim,omitempty"`
+	ScheduleWorkspaceUID   string                  `json:"schedule_workspace_uid,omitempty"`
+	LiteSiteSnapshotUID    string                  `json:"lite_site_snapshot_uid,omitempty"`
+	Cluster                string                  `json:"cluster"`
+	Namespace              string                  `json:"namespace"`
+	Image                  string                  `json:"image"`
+	ServiceAccount         string                  `json:"service_account"`
+	ArtifactClaim          string                  `json:"artifact_claim"`
+	ArtifactStorageClass   string                  `json:"artifact_storage_class,omitempty"`
+	WorkspaceClaim         string                  `json:"workspace_claim,omitempty"`
+	WorkspaceStorageClass  string                  `json:"workspace_storage_class,omitempty"`
+	InstanceStorageClass   string                  `json:"instance_storage_class,omitempty"`
+	KeySecret              string                  `json:"key_secret"`
+	SourceReadSecret       string                  `json:"source_read_secret,omitempty"`
+	RestoreWriteSecret     string                  `json:"restore_write_secret,omitempty"`
+	RestoreReadSecret      string                  `json:"restore_read_secret,omitempty"`
+	RuntimeSecret          string                  `json:"runtime_secret,omitempty"`
+	RuntimeActivation      *trialRuntimeDeployment `json:"runtime_activation,omitempty"`
+	HermesHistory          *trialHermesPlacement   `json:"hermes_history,omitempty"`
+	NativeHistory          *trialNativePlacement   `json:"native_history,omitempty"`
+	WorkspaceFiles         *workspaceSource        `json:"workspace_files,omitempty"`
+	TeamBackup             *teamBackupSource       `json:"team_backup,omitempty"`
+	TeamBackups            []teamBackupSource      `json:"team_backups,omitempty"`
+	AIGatewayBackup        bool                    `json:"ai_gateway_backup,omitempty"`
+	SkillHubBackup         bool                    `json:"skill_hub_backup,omitempty"`
+	ResourcesBackup        bool                    `json:"resources_backup,omitempty"`
+	OpenClawConfigBackup   bool                    `json:"openclaw_config_backup,omitempty"`
+	SiteSettingsBackup     bool                    `json:"site_settings_backup,omitempty"`
+	SkillHubClaim          string                  `json:"skill_hub_claim,omitempty"`
+	TeamRedisSecret        string                  `json:"team_redis_secret,omitempty"`
+	TeamManagerService     string                  `json:"team_manager_service,omitempty"`
 }
 
 type trialHermesPlacement struct {
@@ -90,6 +96,24 @@ type trialEnvironmentStatus struct {
 	State   string            `json:"state"`
 }
 
+// A deferred source has no destination authority. A later recovery profile
+// must still meet all the normal target and isolation requirements.
+func (p trialEnvironment) sourceOnly() bool {
+	return p.DeferredTarget && p.Side == "source"
+}
+
+func (p trialEnvironment) validDestination() bool {
+	if p.sourceOnly() {
+		return reflect.DeepEqual(p.Target, trialPlacement{})
+	}
+	return p.Target.valid() && strings.HasPrefix(p.Target.Namespace, "cm-drill-") &&
+		(p.Source.Cluster != p.Target.Cluster || p.Source.Namespace != p.Target.Namespace) &&
+		p.Target.validRuntimeActivation() && p.Target.SourceReadSecret == "" &&
+		p.Target.RestoreReadSecret != "" && p.Target.RestoreWriteSecret != "" &&
+		p.Target.RestoreReadSecret != p.Target.RestoreWriteSecret && p.Target.InstanceStorageClass != "" &&
+		p.Target.RuntimeSecret != p.Target.RestoreWriteSecret && p.Target.RuntimeSecret != p.Target.RestoreReadSecret
+}
+
 func (p trialEnvironment) local() trialPlacement {
 	if p.Side == "source" {
 		return p.Source
@@ -106,8 +130,8 @@ func (p trialPlacement) valid() bool {
 			return false
 		}
 	}
-	for _, optional := range []string{p.ArtifactStorageClass, p.WorkspaceClaim, p.WorkspaceStorageClass, p.InstanceStorageClass,
-		p.SourceReadSecret, p.RestoreWriteSecret, p.RestoreReadSecret, p.RuntimeSecret, p.TeamRedisSecret} {
+	for _, optional := range []string{p.ArtifactStorageClass, p.WorkspaceClaim, p.ScheduleWorkspaceClaim, p.WorkspaceStorageClass, p.InstanceStorageClass,
+		p.OffsiteSecret, p.SourceReadSecret, p.RestoreWriteSecret, p.RestoreReadSecret, p.RuntimeSecret, p.TeamRedisSecret} {
 		if optional != "" && len(validation.IsDNS1123Subdomain(optional)) != 0 {
 			return false
 		}
@@ -142,7 +166,8 @@ func (s *Service) environmentProfile() (trialEnvironment, error) {
 	defer clear(raw)
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&p) != nil || decoder.Decode(new(any)) != io.EOF || !p.Source.valid() || !p.Target.valid() ||
+	if decoder.Decode(&p) != nil || decoder.Decode(new(any)) != io.EOF || !p.Source.valid() || !p.validDestination() ||
+		(p.DeferredTarget && (len(p.Contents) != 0 || p.Source.NativeHistory != nil || p.Source.HermesHistory != nil || p.Source.WorkspaceFiles != nil)) ||
 		!p.Source.validHermesSource() || !p.Source.validNativeSource() || p.Target.HermesHistory != nil || p.Target.NativeHistory != nil ||
 		!p.validProWorkspace() || !p.validInstancePlacements() || !p.validTeamBackup() || !p.validLiteSite() || p.Target.AIGatewayBackup ||
 		p.Target.ResourcesBackup || p.Target.OpenClawConfigBackup || p.Target.SiteSettingsBackup ||
@@ -151,13 +176,10 @@ func (s *Service) environmentProfile() (trialEnvironment, error) {
 		(p.Source.NativeHistory != nil && (p.Target.WorkspaceClaim == "" || p.Target.WorkspaceClaim == p.Target.ArtifactClaim)) ||
 		p.Target.WorkspaceFiles != nil || (p.Source.WorkspaceFiles != nil && !p.Source.WorkspaceFiles.valid(p.Source)) ||
 		len(validation.IsDNS1123Label(p.Revision)) != 0 || (p.Side != "source" && p.Side != "target") ||
-		!strings.HasPrefix(p.Target.Namespace, "cm-drill-") ||
-		(p.Source.Cluster == p.Target.Cluster && p.Source.Namespace == p.Target.Namespace) ||
 		p.Source.SourceReadSecret == "" || p.Source.RestoreReadSecret != "" || p.Source.RestoreWriteSecret != "" || p.Source.RuntimeSecret != "" ||
-		p.Source.RuntimeActivation != nil || !p.Target.validRuntimeActivation() ||
-		p.Target.SourceReadSecret != "" || p.Target.RestoreReadSecret == "" || p.Target.RestoreWriteSecret == "" ||
-		p.Target.RestoreReadSecret == p.Target.RestoreWriteSecret || p.Target.InstanceStorageClass == "" ||
-		p.Target.RuntimeSecret == p.Target.RestoreWriteSecret || p.Target.RuntimeSecret == p.Target.RestoreReadSecret {
+		p.Source.RuntimeActivation != nil || p.Target.OffsiteSecret != "" || p.Target.OffsiteEndpoint != "" ||
+		(p.Source.OffsiteEndpoint != "" && (p.Source.ServiceAccount == "default" || p.Source.OffsiteSecret == "" || !validOffsiteEndpoint(p.Source.OffsiteEndpoint))) ||
+		(p.Source.OffsiteSecret != "" && (p.Source.OffsiteSecret == p.Source.KeySecret || p.Source.OffsiteSecret == p.Source.SourceReadSecret)) {
 		return trialEnvironment{}, errConfig
 	}
 	if p.Side == "target" && (p.Target.Namespace != s.value("RESTORE_NAMESPACE") ||
@@ -253,17 +275,7 @@ func (s *Service) environment(ctx context.Context, prepare bool) trialEnvironmen
 	if !prepare || result.State != "waiting" {
 		return result
 	}
-	patch, _ := json.Marshal([]struct {
-		Op    string `json:"op"`
-		Path  string `json:"path"`
-		Value any    `json:"value"`
-	}{
-		{"test", "/metadata/uid", job.UID},
-		{"test", "/metadata/resourceVersion", job.ResourceVersion},
-		{"test", "/spec/suspend", true},
-		{"replace", "/spec/suspend", false},
-	})
-	updated, err := jobs.Patch(ctx, p.Job.Name, types.JSONPatchType, patch, meta.PatchOptions{})
+	updated, err := resumeTrialJob(ctx, jobs, job)
 	if err != nil {
 		// An overlapping click or a lost response may have already started the Job.
 		updated, err = jobs.Get(ctx, p.Job.Name, meta.GetOptions{})
@@ -309,4 +321,18 @@ func (s *Service) handlePrepareEnvironment(c *gin.Context) {
 	}()
 	result := s.environment(c.Request.Context(), true)
 	c.JSON(http.StatusOK, result)
+}
+
+func resumeTrialJob(ctx context.Context, jobs environmentJobs, job *batch.Job) (*batch.Job, error) {
+	patch, _ := json.Marshal([]struct {
+		Op    string `json:"op"`
+		Path  string `json:"path"`
+		Value any    `json:"value"`
+	}{
+		{"test", "/metadata/uid", job.UID},
+		{"test", "/metadata/resourceVersion", job.ResourceVersion},
+		{"test", "/spec/suspend", true},
+		{"replace", "/spec/suspend", false},
+	})
+	return jobs.Patch(ctx, job.Name, types.JSONPatchType, patch, meta.PatchOptions{})
 }

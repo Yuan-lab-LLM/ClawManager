@@ -29,7 +29,7 @@ func (s *Service) handleBackupRequest(preview bool) gin.HandlerFunc {
 			c.JSON(http.StatusServiceUnavailable, Readiness{Missing: []string{missing}})
 			return
 		}
-		task := Task{selection: selection, RetryOf: c.GetString("trialRetryOf")}
+		task := Task{selection: selection, RetryOf: c.GetString("trialRetryOf"), LiveWorkspace: c.GetBool("trialLiveWorkspace")}
 		if selection != nil {
 			task.retryRequest, _ = json.Marshal(selection)
 			task.retryProfile = retryFingerprint(*environment.Profile)

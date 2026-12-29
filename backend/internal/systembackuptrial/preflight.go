@@ -13,6 +13,7 @@ import (
 )
 
 type restorePreflight struct {
+	Capacity         *workspaceEstimate       `json:"workspace_capacity,omitempty"`
 	Comparison       *restoreComparison       `json:"comparison,omitempty"`
 	BackupID         string                   `json:"backup_id"`
 	Readback         bool                     `json:"readback_verified"`
@@ -195,7 +196,11 @@ func (s *Service) checkRestoreArtifact(ctx context.Context, id string) (result r
 	}
 	result.Readback, result.Counts = true, m.Counts
 	result.CiphertextSHA256 = bundle.ciphertextSHA256
-	result.Comparison = s.compareRestore(ctx, bundle)
+	result.Comparison, result.Missing = s.compareRestore(ctx, bundle)
+	if result.Missing != "" {
+		return result
+	}
+	result.Capacity = s.workspaceEstimate(m)
 	if m.Hermes != nil {
 		result.Hermes = &m.Hermes.historyReceipt
 	}
@@ -228,12 +233,10 @@ func (s *Service) checkRestoreArtifact(ctx context.Context, id string) (result r
 			result.Missing = "restore_artifact_readback"
 			return result
 		}
-		root, err := s.openWorkspaceTarget()
-		if err != nil {
+		if err := s.checkLitePublication(ctx, bundle.snapshot); err != nil {
 			result.Missing = category(err)
 			return result
 		}
-		root.Close()
 	}
 	if m.isTeamBackup() {
 		result.Team = m.Team
@@ -277,31 +280,25 @@ type restoreComparison struct {
 
 // These totals describe the live target, including bootstrap records. Only the
 // normal restore transaction can decide whether existing rows may be reused.
-func (s *Service) compareRestore(ctx context.Context, b restoredArtifact) *restoreComparison {
+func (s *Service) compareRestore(ctx context.Context, b restoredArtifact) (*restoreComparison, string) {
 	m := b.manifest
 	out := &restoreComparison{Format: b.snapshot.Version, SourceImage: m.SourceImage, SourceStorage: m.SourceStorage}
 	p, err := s.environmentProfile()
 	if err != nil || p.Side != "target" {
-		return out
+		return out, ""
 	}
 	out.TargetImage = p.Target.Image
 	out.TargetStorage = p.Target.WorkspaceStorageClass
-	db, name, err := s.database("RESTORE_READ")
-	if err != nil {
-		return out
-	}
-	defer db.Close()
 	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	target := domain.DrillTarget{Database: name, ServerUUID: s.value("RESTORE_UUID"), CheckIsolation: func(ctx context.Context) error {
-		if s.value("RESTORE_ISOLATED") != "true" {
-			return domain.ErrIsolation
+	db, _, err := s.checkedRestoreReader(probe, p.Target)
+	if err != nil {
+		if p.Target.RuntimeActivation != nil {
+			return out, category(err)
 		}
-		return ctx.Err()
-	}}
-	if domain.CheckTrialTargetReader(probe, db, target) != nil {
-		return out
+		return out, ""
 	}
+	defer db.Close()
 	out.Rows = map[string]int{}
 	for _, table := range []string{"users", "instances", "teams", "llm_models", "skills", "openclaw_config_bundles", "system_image_settings", "enterprise_auth_settings", "northbound_admin_settings", "user_quotas", "routing_classifier_settings", "openclaw_config_resources"} {
 		if _, included := m.Counts[table]; !included {
@@ -312,5 +309,5 @@ func (s *Service) compareRestore(ctx context.Context, b restoredArtifact) *resto
 			out.Rows[table] = count
 		}
 	}
-	return out
+	return out, ""
 }

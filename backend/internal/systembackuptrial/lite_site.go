@@ -38,15 +38,16 @@ var liteRecordLimits = domain.Limits{MaxRows: 1_000_000, MaxBytes: 256 << 20}
 var liteWorkspaceLimits = workspace.Limits{MaxFiles: 1_000_000, MaxBytes: maxLiteWorkspaces}
 
 func (p trialEnvironment) validLiteSite() bool {
-	if p.Target.LiteSiteSnapshotUID != "" {
+	if p.Target.ScheduleWorkspaceClaim != "" || p.Target.ScheduleWorkspaceUID != "" ||
+		((p.Source.ScheduleWorkspaceClaim != "" || p.Source.ScheduleWorkspaceUID != "") && !p.Source.validLiveWorkspace()) || p.Target.LiteSiteSnapshotUID != "" {
 		return false
 	}
 	if p.Source.LiteSiteSnapshotUID == "" {
 		return true
 	}
-	return trialJobUID.MatchString(p.Source.LiteSiteSnapshotUID) && p.Source.WorkspaceClaim != "" &&
-		p.Target.WorkspaceClaim != "" && p.Target.WorkspaceStorageClass == p.Target.InstanceStorageClass &&
-		p.Target.RuntimeActivation != nil &&
+	return trialJobUID.MatchString(p.Source.LiteSiteSnapshotUID) && p.Source.WorkspaceClaim != "" && p.Source.WorkspaceClaim != p.Source.ArtifactClaim &&
+		(p.sourceOnly() || (p.Target.WorkspaceClaim != "" && p.Target.WorkspaceStorageClass == p.Target.InstanceStorageClass &&
+			p.Target.RuntimeActivation != nil)) &&
 		len(p.Contents) == 0 && p.Source.HermesHistory == nil &&
 		p.Source.NativeHistory == nil && p.Source.WorkspaceFiles == nil
 }
@@ -119,6 +120,8 @@ func liteWorkspacePaths(snapshot domain.Snapshot) ([]string, error) {
 func liteWorkspaceLayout(location string) workspace.Layout {
 	kind, _, _ := strings.Cut(location, "/")
 	switch kind {
+	case "openclaw":
+		return workspace.OpenClawInstanceV1
 	case "workbuddy":
 		return workspace.WorkBuddyInstanceWineV1
 	case "deepseek-harness":
@@ -178,7 +181,7 @@ func archiveLiteWorkspaces(ctx context.Context, dst io.Writer, root *os.Root, pa
 		_, err = io.WriteString(dst, location+"\n")
 		if err == nil {
 			if id, ok := strings.CutPrefix(filepath.Base(location), "instance-"); ok && teamInstances[id] {
-				report, err = workspace.ArchiveFiltered(ctx, home, dst, liteWorkspaceLimits, portableLiteTeamPath)
+				report, err = workspace.ArchiveFiltered(ctx, home, dst, liteWorkspaceLimits, liteWorkspaceLayout(location), portableLiteTeamPath)
 			} else {
 				report, err = workspace.ArchiveWithLayout(ctx, home, dst, liteWorkspaceLimits, liteWorkspaceLayout(location))
 			}
@@ -270,21 +273,24 @@ func consumeLiteWorkspaces(ctx context.Context, store storage, id string, receip
 }
 
 func (s *Service) backupLiteSite(ctx context.Context, task *Task, profile trialEnvironment, source *sql.DB, database, uuid string, key []byte, store storage, selected *domain.TrialScope, catalogs domain.TrialCatalogContent, teamIDs []int64) error {
-	name := s.value("LITE_SITE_SOURCE_ROOT")
-	if !filepath.IsAbs(name) || filepath.Clean(name) != name || filepath.Dir(name) == name {
-		return errConfig
+	var root *os.Root
+	var err error
+	if task.LiveWorkspace {
+		root, err = s.openLiveWorkspace(ctx, profile.Source)
+	} else {
+		name := s.value("LITE_SITE_SOURCE_ROOT")
+		if !filepath.IsAbs(name) || filepath.Clean(name) != name || filepath.Dir(name) == name {
+			return errConfig
+		}
+		if err := checkTeamSnapshotClaim(ctx, profile.Source, profile.Source.LiteSiteSnapshotUID); err != nil {
+			return err
+		}
+		root, err = openRegisteredWorkspace(name)
 	}
-	root, err := os.OpenRoot(name)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-	if readOnly, err := restoreMountReadOnly(root); err != nil || !readOnly {
-		return errConfig
-	}
-	if err := checkTeamSnapshotClaim(ctx, profile.Source, profile.Source.LiteSiteSnapshotUID); err != nil {
-		return err
-	}
 	teams, capture := liteCapture(ctx, source, database, uuid, profile, teamIDs, selected, catalogs)
 	snapshot, proofs, err := capture()
 	if err != nil {
@@ -298,7 +304,12 @@ func (s *Service) backupLiteSite(ctx context.Context, task *Task, profile trialE
 	if err != nil {
 		return err
 	}
-	archives, err := s.captureTeamArchives(ctx, profile.Source, teams, proofs, true)
+	var archives []teamArchive
+	if task.LiveWorkspace {
+		archives, err = captureLiveTeams(ctx, root, profile.Source.ScheduleWorkspaceUID, teams, proofs)
+	} else {
+		archives, err = s.captureTeamArchives(ctx, profile.Source, teams, proofs, true)
+	}
 	if err != nil {
 		return err
 	}
@@ -336,7 +347,29 @@ func (s *Service) backupLiteSite(ctx context.Context, task *Task, profile trialE
 			_ = removeOwned(store.writer, files.Name)
 		}
 	}()
-	if err := checkTeamSnapshotClaim(ctx, profile.Source, profile.Source.LiteSiteSnapshotUID); err != nil {
+	if task.LiveWorkspace {
+		task.Stage = "verify_workspace_files"
+		progress := s.workspaceProgress(task, len(paths))
+		s.publish(*task)
+		members := domain.TrialTeamInstanceIDs(snapshot)
+		compare := func(location string, src io.Reader) error {
+			progress(location, nil)
+			if err := verifyLiveInstance(ctx, root, location, src, members); err != nil {
+				return err
+			}
+			progress(location, &workspace.Report{})
+			return nil
+		}
+		if err := consumeLiteWorkspaces(ctx, store, task.ID, files, key, paths, compare); err != nil {
+			return errLiveChanged
+		}
+		if err := verifyLiveTeams(ctx, root, archives); err != nil {
+			return err
+		}
+		if !s.liveWorkspaceReady(ctx, profile.Source) {
+			return errLiveWorkspace
+		}
+	} else if err := checkTeamSnapshotClaim(ctx, profile.Source, profile.Source.LiteSiteSnapshotUID); err != nil {
 		return err
 	}
 	current, currentProofs, err := capture()
@@ -345,6 +378,9 @@ func (s *Service) backupLiteSite(ctx context.Context, task *Task, profile trialE
 	}
 	currentHash, err := domain.Digest(current)
 	if err != nil || currentHash != sourceHash {
+		if task.LiveWorkspace {
+			return errLiveChanged
+		}
 		return domain.ErrTrialScope
 	}
 	if !maps.Equal(proofs, currentProofs) {
@@ -474,6 +510,54 @@ func (m *liteTeamMember) verify(ctx context.Context, root *os.Root, location str
 	return checkLiteWorkspaceArchive(location, src)
 }
 
+// Probe the same parent and directory inheritance used when publishing a
+// missing instance. A writable volume alone does not imply chown is allowed.
+// Existing instances are verified in place by the restore pass.
+func (s *Service) checkLitePublication(ctx context.Context, snapshot domain.Snapshot) error {
+	paths, err := liteWorkspacePaths(snapshot)
+	if err != nil {
+		return err
+	}
+	root, err := s.openWorkspaceTarget()
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return probeLiteParents(ctx, root, paths)
+}
+
+func probeLiteParents(ctx context.Context, root *os.Root, paths []string) error {
+	checked := make(map[string]bool)
+	for _, location := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		existing, err := openWorkspaceDirectory(root, location)
+		if err == nil {
+			existing.Close()
+			continue
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return errWorkspaceFiles
+		}
+		dst, err := workspaceDestinationAt(root, ".", location)
+		if err != nil {
+			return err
+		}
+		// Thousands of new instances can share one publication parent.
+		parent := dst.parent.Name()
+		if !checked[parent] {
+			err = probeWorkspacePublish(dst.parent, dst.nested)
+			checked[parent] = true
+		}
+		dst.parent.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func writeLiteWorkspace(ctx context.Context, root *os.Root, location string, src io.Reader, member *liteTeamMember) error {
 	existing, err := openWorkspaceDirectory(root, location)
 	if err == nil {
@@ -509,7 +593,7 @@ func writeLiteWorkspace(ctx context.Context, root *os.Root, location string, src
 	}
 	defer leaf.Close()
 	if member != nil {
-		if _, err := workspace.RestoreWithFileReadback(ctx, leaf, src, liteWorkspaceLimits, true); err != nil {
+		if _, err := workspace.RestoreWithFileReadback(ctx, leaf, src, liteWorkspaceLimits, true, liteWorkspaceLayout(location)); err != nil {
 			return err
 		}
 		if err := member.prepare(ctx, leaf, location); err != nil {
@@ -524,7 +608,23 @@ func writeLiteWorkspace(ctx context.Context, root *os.Root, location string, src
 	return publishWorkspaceFiles(parent, stage, destination.name)
 }
 
-func (s *Service) restoreLiteWorkspaces(ctx context.Context, task *Task, id, database string, bundle restoredArtifact, teams trialTeamRestores) error {
+// A completed write pass does not imply that the restored files match.
+// Publish a separate counter for each pass and keep the failing instance.
+func (s *Service) restoreWorkspacePass(task *Task, stage string, total int, visit func(string, io.Reader) error) func(string, io.Reader) error {
+	task.Stage = stage
+	progress := s.workspaceProgress(task, total)
+	s.publish(*task)
+	return func(location string, r io.Reader) error {
+		progress(location, nil)
+		if err := visit(location, r); err != nil {
+			return err
+		}
+		progress(location, &workspace.Report{})
+		return nil
+	}
+}
+
+func (s *Service) restoreLiteWorkspaces(ctx context.Context, task *Task, id, database string, bundle restoredArtifact, teams trialTeamRestores, beforeProof func() error) error {
 	profile, err := s.environmentProfile()
 	if err != nil || profile.Side != "target" || profile.Source.LiteSiteSnapshotUID == "" {
 		return errConfig
@@ -556,19 +656,13 @@ func (s *Service) restoreLiteWorkspaces(ctx context.Context, task *Task, id, dat
 		}
 	}
 	store := storage{reader: mount}
-	progress := s.workspaceProgress(task, len(paths))
-	if err := consumeLiteWorkspaces(ctx, store, id, *bundle.manifest.Lite, key, paths, func(location string, r io.Reader) error {
-		progress(location, nil)
-		if err := writeLiteWorkspace(ctx, root, location, r, members[location]); err != nil {
-			return err
-		}
-		progress(location, &workspace.Report{})
-		return nil
-	}); err != nil {
+	write := s.restoreWorkspacePass(task, "restore_workspace_files", len(paths), func(location string, r io.Reader) error {
+		return writeLiteWorkspace(ctx, root, location, r, members[location])
+	})
+	if err := consumeLiteWorkspaces(ctx, store, id, *bundle.manifest.Lite, key, paths, write); err != nil {
 		return err
 	}
-	if err := consumeLiteWorkspaces(ctx, store, id, *bundle.manifest.Lite, key, paths, func(location string, r io.Reader) error {
-		task.Progress.Instance = strings.TrimPrefix(filepath.Base(location), "instance-")
+	verify := s.restoreWorkspacePass(task, "verify_workspace_files", len(paths), func(location string, r io.Reader) error {
 		if member := members[location]; member != nil {
 			return member.verify(ctx, root, location, r)
 		}
@@ -579,10 +673,17 @@ func (s *Service) restoreLiteWorkspaces(ctx context.Context, task *Task, id, dat
 		defer home.Close()
 		_, err = workspace.VerifyWithLayout(ctx, home, r, liteWorkspaceLimits, true, liteWorkspaceLayout(location))
 		return err
+	})
+	if err := s.verifyPart(task, "workspace_files", func() error {
+		return consumeLiteWorkspaces(ctx, store, id, *bundle.manifest.Lite, key, paths, verify)
 	}); err != nil {
 		return err
 	}
-	task.Progress.Instance = ""
+	if err := beforeProof(); err != nil {
+		return err
+	}
+	task.Stage = "publish_restore_proof"
+	s.publish(*task)
 	return publishLiteRestoreProof(ctx, root, s.liteSiteProof(profile, key, id, database, bundle))
 }
 

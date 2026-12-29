@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -59,16 +60,16 @@ func (p trialEnvironment) validTeamBackup() bool {
 	for _, team := range teams {
 		if !team.valid() || seen[team.ID] || team.SnapshotUID != teams[0].SnapshotUID || p.Source.WorkspaceClaim == team.SourceClaim ||
 			(p.Source.LiteSiteSnapshotUID != "" && p.Source.LiteSiteSnapshotUID != team.SnapshotUID) ||
-			len(validation.IsDNS1123Label(p.Target.Namespace+"-user-"+strconv.FormatInt(team.UserID, 10))) != 0 {
+			(!p.sourceOnly() && len(validation.IsDNS1123Label(p.Target.Namespace+"-user-"+strconv.FormatInt(team.UserID, 10))) != 0) {
 			return false
 		}
 		seen[team.ID] = true
 	}
 	return p.Source.WorkspaceClaim != "" && p.Source.WorkspaceClaim != p.Source.ArtifactClaim &&
-		p.Target.WorkspaceClaim != "" &&
-		p.Target.WorkspaceClaim != p.Target.ArtifactClaim && p.Target.WorkspaceStorageClass == p.Target.InstanceStorageClass &&
-		p.Target.RuntimeSecret != "" && (p.Target.TeamManagerService == "" || len(validation.IsDNS1123Label(p.Target.TeamManagerService)) == 0) &&
-		p.Target.TeamRedisSecret != "" && p.Target.RuntimeActivation != nil &&
+		(p.sourceOnly() || (p.Target.WorkspaceClaim != "" &&
+			p.Target.WorkspaceClaim != p.Target.ArtifactClaim && p.Target.WorkspaceStorageClass == p.Target.InstanceStorageClass &&
+			p.Target.RuntimeSecret != "" && (p.Target.TeamManagerService == "" || len(validation.IsDNS1123Label(p.Target.TeamManagerService)) == 0) &&
+			p.Target.TeamRedisSecret != "" && p.Target.RuntimeActivation != nil)) &&
 		len(p.Contents) == 0 && p.Source.HermesHistory == nil && p.Source.NativeHistory == nil && p.Source.WorkspaceFiles == nil
 }
 
@@ -247,18 +248,22 @@ func (s *Service) captureTeamArchives(ctx context.Context, placement trialPlacem
 }
 
 func captureTeamArchive(ctx context.Context, root string, scope teamBackupSource, proof domain.TrialTeamProof, combined bool, captured time.Time) (teamArchive, error) {
-	snapshotAt, _ := time.Parse(time.RFC3339, scope.SnapshotAt)
-	stoppedAt, stoppedErr := time.Parse(time.RFC3339Nano, proof.StoppedAt)
-	if proof.Operation != scope.StopOperation || stoppedErr != nil || snapshotAt.Before(stoppedAt) || captured.Before(snapshotAt) {
-		return teamArchive{}, domain.ErrTeamNotStopped
-	}
 	mount, err := openRegisteredWorkspace(root)
 	if err != nil {
 		return teamArchive{}, err
 	}
 	defer mount.Close()
+	return captureMountedTeam(ctx, mount, scope, proof, combined, captured)
+}
+
+func captureMountedTeam(ctx context.Context, mount *os.Root, scope teamBackupSource, proof domain.TrialTeamProof, combined bool, captured time.Time) (teamArchive, error) {
+	snapshotAt, _ := time.Parse(time.RFC3339, scope.SnapshotAt)
+	stoppedAt, stoppedErr := time.Parse(time.RFC3339Nano, proof.StoppedAt)
+	if proof.Operation != scope.StopOperation || stoppedErr != nil || snapshotAt.Before(stoppedAt) || captured.Before(snapshotAt) {
+		return teamArchive{}, domain.ErrTeamNotStopped
+	}
 	var archive workspaceArchiveBuffer
-	if _, err := workspace.ArchiveFiltered(ctx, mount, &archive, workspaceFileLimits, teamArchivePath); err != nil {
+	if _, err := workspace.ArchiveFiltered(ctx, mount, &archive, workspaceFileLimits, "", teamArchivePath); err != nil {
 		clear(archive.Bytes())
 		return teamArchive{}, errWorkspaceFiles
 	}

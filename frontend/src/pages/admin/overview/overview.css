@@ -1006,6 +1006,9 @@
     font-size: 15px;
   }
   .ao-trend-tabs {
+    max-width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-end;
     margin-left: auto;
   }
   .ao-trend-tabs button {

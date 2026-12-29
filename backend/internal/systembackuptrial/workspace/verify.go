@@ -20,6 +20,16 @@ func Verify(ctx context.Context, root *os.Root, src io.Reader, limits Limits, pr
 }
 
 func VerifyWithLayout(ctx context.Context, root *os.Root, src io.Reader, limits Limits, preserveOwner bool, layout Layout) (Report, error) {
+	return verify(ctx, root, src, limits, preserveOwner, layout, nil)
+}
+
+// VerifyFiltered compares a filtered capture with the same source scope,
+// including new entries, without requiring excluded runtime files to be absent.
+func VerifyFiltered(ctx context.Context, root *os.Root, src io.Reader, limits Limits, layout Layout, include func(string) bool) (Report, error) {
+	return verify(ctx, root, src, limits, true, layout, include)
+}
+
+func verify(ctx context.Context, root *os.Root, src io.Reader, limits Limits, preserveOwner bool, layout Layout, include func(string) bool) (Report, error) {
 	var report Report
 	if root == nil || limits.MaxFiles <= 0 || limits.MaxBytes <= 0 || !layout.executable() || layout.source(root) != nil {
 		return report, ErrArchive
@@ -36,7 +46,7 @@ func VerifyWithLayout(ctx context.Context, root *os.Root, src io.Reader, limits 
 		}
 		special := h.Mode & 07000
 		sharedDirectory := h.Typeflag == tar.TypeDir && special == 02000 && preserveOwner && runtime.GOOS == "linux"
-		if !layout.entry(h) || !layout.pax(h) || seen[h.Name] || h.Size < 0 || h.Uid < 0 || h.Gid < 0 || (special != 0 && !sharedDirectory) || (h.Name == "." && h.Typeflag != tar.TypeDir) || (h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA && h.Size != 0) {
+		if (include != nil && h.Name != "." && !include(h.Name)) || !layout.entry(h) || !layout.pax(h) || seen[h.Name] || h.Size < 0 || h.Uid < 0 || h.Gid < 0 || (special != 0 && !sharedDirectory) || (h.Name == "." && h.Typeflag != tar.TypeDir) || (h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeRegA && h.Size != 0) {
 			return report, ErrArchive
 		}
 		seen[h.Name] = true
@@ -111,7 +121,13 @@ func VerifyWithLayout(ctx context.Context, root *os.Root, src io.Reader, limits 
 		}
 	}
 	count := 0
-	err := fs.WalkDir(root.FS(), ".", func(name string, _ fs.DirEntry, e error) error {
+	err := fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, e error) error {
+		if e == nil && include != nil && name != "." && !include(name) {
+			if entry.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
 		if e != nil || !seen[name] {
 			return ErrArchive
 		}

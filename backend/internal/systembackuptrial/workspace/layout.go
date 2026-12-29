@@ -20,6 +20,7 @@ const WorkBuddyWineV1 Layout = "workbuddy-lite-wine.v1"
 const WorkBuddyInstanceWineV1 Layout = "workbuddy-lite-instance-wine.v1"
 const DeepSeekHarnessV1 Layout = "deepseek-harness-node-modules.v1"
 const DeepSeekHarnessInstanceV1 Layout = "deepseek-harness-lite-instance.v1"
+const OpenClawInstanceV1 Layout = "openclaw-lite-instance.v1"
 const deepSeekModules = ".dsh/profiles/node_modules"
 const deepSeekImage = "/usr/local/lib/node_modules/@deepseek-ai/dsh"
 
@@ -68,7 +69,7 @@ func (l Layout) deepSeekPath(p string) string {
 	}
 	return p
 }
-func (l Layout) Known() bool      { return l == "" || l.wine() || l.deepSeek() }
+func (l Layout) Known() bool      { return l == "" || l.wine() || l.deepSeek() || l == OpenClawInstanceV1 }
 func (l Layout) executable() bool { return l.Known() && (l == "" || runtime.GOOS == "linux") }
 func (l Layout) name(s string) bool {
 	return validName(s) || (l.wine() && (s == l.winePath(wineC) || s == l.winePath(wineZ)))
@@ -85,6 +86,9 @@ func (l Layout) entry(h *tar.Header) bool {
 			return h.Typeflag == tar.TypeSymlink && h.Linkname == "/" && h.Size == 0
 		}
 	}
+	if l == OpenClawInstanceV1 && h.Typeflag == tar.TypeSymlink && path.IsAbs(h.Linkname) {
+		return h.Size == 0 && openClawImageLink(h.Name, h.Linkname)
+	}
 	if l.deepSeek() && h.Typeflag == tar.TypeSymlink && path.IsAbs(h.Linkname) {
 		name := h.Name
 		if l == DeepSeekHarnessInstanceV1 {
@@ -97,6 +101,39 @@ func (l Layout) entry(h *tar.Header) bool {
 		return h.Size == 0 && deepSeekLink(name, h.Linkname)
 	}
 	return h.Typeflag != tar.TypeSymlink || validLink(h.Name, h.Linkname)
+}
+
+// OpenClaw Lite seeds these npm projects from the runtime image. Transport
+// only link text. A top-level plugin must resolve to its own project, and
+// a dependency must mirror its exact project-relative path in /defaults.
+var openClawProjects = map[string]string{
+	"openclaw-feishu-dc69f44688":                     "@openclaw/feishu",
+	"wecom-wecom-openclaw-plugin-18f843d908":         "@wecom/wecom-openclaw-plugin",
+	"dingtalk-real-ai-dingtalk-connector-aa54111b45": "@dingtalk-real-ai/dingtalk-connector",
+}
+
+func openClawImageLink(name, target string) bool {
+	const root = "home/.openclaw/npm/"
+	const projects = "/defaults/.openclaw/npm/projects/"
+	const image = "/usr/local/lib/node_modules/openclaw"
+	switch name {
+	case root + "node_modules/openclaw":
+		return target == image
+	case "home/.openclaw/plugin-skills/canvas":
+		return target == image+"/dist/extensions/canvas/skills/canvas"
+	case "home/.openclaw/plugin-skills/browser-automation":
+		return target == image+"/dist/extensions/browser/skills/browser-automation"
+	}
+	rel, ok := strings.CutPrefix(target, projects)
+	if !ok {
+		return false
+	}
+	project, pkg, ok := strings.Cut(rel, "/node_modules/")
+	plugin, known := openClawProjects[project]
+	if !ok || !known || !npmPackage.MatchString(pkg) {
+		return false
+	}
+	return name == root+"projects/"+rel || (pkg == plugin && name == root+"node_modules/"+plugin)
 }
 
 // These are image-owned package links observed in rc.6, not instance data.

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"clawreef/internal/middleware"
 	"github.com/gin-gonic/gin"
 )
 
@@ -15,6 +16,7 @@ const trialDownloadValidity = time.Minute
 
 type trialDownloadTicket struct {
 	id, digest string
+	actor      int
 	expires    time.Time
 }
 
@@ -38,6 +40,11 @@ func (s *Service) handleDownloadTicket(c *gin.Context) {
 		c.AbortWithStatus(http.StatusServiceUnavailable)
 		return
 	}
+	user := middleware.GetCurrentUser(c)
+	if user == nil || user.ID <= 0 {
+		c.AbortWithStatus(http.StatusForbidden)
+		return
+	}
 	token := newID()
 	now := time.Now()
 	s.mu.Lock()
@@ -54,7 +61,7 @@ func (s *Service) handleDownloadTicket(c *gin.Context) {
 		c.AbortWithStatus(http.StatusTooManyRequests)
 		return
 	}
-	s.downloadTickets[token] = trialDownloadTicket{id, request.Digest, now.Add(trialDownloadValidity)}
+	s.downloadTickets[token] = trialDownloadTicket{id: id, digest: request.Digest, actor: user.ID, expires: now.Add(trialDownloadValidity)}
 	s.mu.Unlock()
 
 	c.SetSameSite(http.SameSiteStrictMode)
@@ -81,5 +88,5 @@ func (s *Service) handleTicketedDownload(c *gin.Context) {
 		c.AbortWithStatus(http.StatusForbidden)
 		return
 	}
-	s.exportDelivery(c, id, ticket.digest)
+	s.auditRequest(c, "download", ticket.actor, func(c *gin.Context) { s.exportDelivery(c, id, ticket.digest) })
 }

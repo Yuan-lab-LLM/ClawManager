@@ -103,6 +103,9 @@ func TestMergedMigrationsMySQL(t *testing.T) {
 					t.Fatalf("%s startup %d: %v", scenario, attempt+1, err)
 				}
 			}
+			if scenario == "fresh" {
+				testTrialObservationState(t, session.Driver().(*sql.DB))
+			}
 			if scenario == "upgrade" {
 				var scope string
 				var version, grants int
@@ -122,5 +125,36 @@ func TestMergedMigrationsMySQL(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Only the fresh, disposable migration fixture is emptied here.
+func testTrialObservationState(t *testing.T, pool *sql.DB) {
+	t.Helper()
+	for _, stmt := range []string{
+		"DELETE FROM observation_summary_day_locks",
+		"DELETE FROM observation_summary_state",
+		"DELETE FROM observation_audit_backfill",
+	} {
+		if _, err := pool.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for pass := 0; pass < 2; pass++ {
+		if err := ensureTrialObservationState(t.Context(), pool); err != nil {
+			t.Fatal(err)
+		}
+		var locks, states, sources, cursor int
+		err := pool.QueryRow(`SELECT
+			(SELECT COUNT(*) FROM observation_summary_day_locks WHERE day_slot BETWEEN 0 AND 255),
+			(SELECT COUNT(*) FROM observation_summary_state WHERE id IN (1,2) AND ready),
+			(SELECT COUNT(*) FROM observation_audit_backfill),
+			(SELECT after_id FROM observation_audit_backfill WHERE source='audit_events')`).Scan(&locks, &states, &sources, &cursor)
+		if err != nil || locks != 256 || states != 2 || sources != 5 || cursor != 42*pass {
+			t.Fatalf("pass %d: locks=%d states=%d sources=%d cursor=%d err=%v", pass, locks, states, sources, cursor, err)
+		}
+		if _, err := pool.Exec("UPDATE observation_audit_backfill SET after_id=42 WHERE source='audit_events'"); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

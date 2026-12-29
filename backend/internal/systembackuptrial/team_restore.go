@@ -448,9 +448,8 @@ func (s *Service) restoreTeam(ctx context.Context, task *Task, bundle restoredAr
 	task.Team, task.Teams = bundle.manifest.Team, bundle.manifest.Teams
 	if bundle.manifest.Lite != nil {
 		task.BackupMode = "lite_site"
-		return s.restoreLiteWorkspaces(ctx, task, task.BackupID, drill.Database, bundle, targets)
 	}
-	return nil
+	return s.finishRestore(ctx, task, reader, drill, bundle, placement, targets)
 }
 
 func (s *Service) checkTeamRestore(ctx context.Context, bundle restoredArtifact) error {

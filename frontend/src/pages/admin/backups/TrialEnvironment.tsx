@@ -15,6 +15,7 @@ type Placement = {
   workspace_storage_class?: string;
   instance_storage_class?: string;
   key_secret: string;
+  offsite_secret?: string;
   source_read_secret?: string;
   restore_write_secret?: string;
   restore_read_secret?: string;
@@ -38,6 +39,7 @@ export type TrialEnvironmentStatus = {
   profile?: {
     revision: string;
     side: 'source' | 'target';
+    deferred_target?: boolean;
     source: Placement;
     target: Placement;
     prepare_job?: { name: string; uid: string };
@@ -45,10 +47,14 @@ export type TrialEnvironmentStatus = {
 };
 
 export type TrialReadiness = {
+  setup_available?: boolean;
+  reprepare?: import('./TrialReprepare').ReprepareStatus;
   missing: string[] | null;
   restore_missing: string[] | null;
   environment?: TrialEnvironmentStatus;
+  archive_history?: boolean;
   import_available?: boolean;
+  recovery_store?: boolean;
   reset_pending?: boolean;
   runtime_admitted?: boolean;
   details?: ReadinessDetails;
@@ -97,14 +103,14 @@ export default function TrialEnvironment({
     cluster: '集群', namespace: '命名空间', image: '镜像', service_account: '服务账号',
     artifact_claim: '产物 PVC', artifact_storage_class: '产物存储类', workspace_claim: '工作区 PVC',
     workspace_storage_class: '工作区存储类', instance_storage_class: '实例存储类',
-    key_secret: '加密密钥 Secret', source_read_secret: '源只读 Secret', restore_write_secret: '恢复写入 Secret',
+    offsite_secret: '异地存储 Secret', key_secret: '加密密钥 Secret', source_read_secret: '源只读 Secret', restore_write_secret: '恢复写入 Secret',
     restore_read_secret: '独立复核 Secret', runtime_secret: '运行账号 Secret',
     skill_hub_claim: 'Skill Hub PVC',
   } : {
     cluster: 'Cluster', namespace: 'Namespace', image: 'Image', service_account: 'Service account',
     artifact_claim: 'Artifact PVC', artifact_storage_class: 'Artifact storage class', workspace_claim: 'Workspace PVC',
     workspace_storage_class: 'Workspace storage class', instance_storage_class: 'Instance storage class',
-    key_secret: 'Encryption key Secret', source_read_secret: 'Source reader Secret', restore_write_secret: 'Restore writer Secret',
+    offsite_secret: 'Offsite storage Secret', key_secret: 'Encryption key Secret', source_read_secret: 'Source reader Secret', restore_write_secret: 'Restore writer Secret',
     restore_read_secret: 'Independent verifier Secret', runtime_secret: 'Runtime account Secret',
     skill_hub_claim: 'Skill Hub PVC',
   };
@@ -123,6 +129,7 @@ export default function TrialEnvironment({
     });
   }
 
+  const sourceOnly = profile?.side === 'source' && profile.deferred_target;
   const showSourceCheck = !!readiness && profile?.side !== 'target';
   const showTargetCheck = !!readiness && profile?.side !== 'source';
   const sourceMissing = readiness?.missing ?? [];
@@ -167,6 +174,10 @@ export default function TrialEnvironment({
       </div>
     </div>
     <div aria-live="polite" className="space-y-1 text-sm">
+      {sourceOnly && <p className="text-[var(--cm-muted)]">{zh
+        ? '仅备份 · 恢复时再配置目标端。请在源端之外保存备份和登记文件，密钥另行保管。'
+        : 'Backup only · Choose a destination at recovery time. Keep backups and registration off-site and store the key separately.'}</p>}
+
       {showSourceCheck && (sourceMissing.length
         ? <p className="text-[var(--cm-warning)]">{zh ? '备份缺项 · ' : 'Backup requires · '}{sourceMissing.map(label).join(' · ')}</p>
         : <p className="text-[var(--cm-success)]">{zh ? '源库身份、基础表结构和备份存储已校验' : 'Source database identity, required tables, and backup storage verified'}</p>)}
@@ -177,9 +188,9 @@ export default function TrialEnvironment({
     {details && <TrialReadinessDetails details={details} label={label} zh={zh} />}
     {profile && <>
       <details>
-        <summary className="cursor-pointer text-sm text-[var(--cm-ink)]">{zh ? '查看源和目标配置' : 'View source and target configuration'}</summary>
+        <summary className="cursor-pointer text-sm text-[var(--cm-ink)]">{sourceOnly ? (zh ? '查看备份源配置' : 'View backup source configuration') : (zh ? '查看源和目标配置' : 'View source and target configuration')}</summary>
         <div className="mt-2 grid gap-3 lg:grid-cols-2">
-          {(['source', 'target'] as const).map((side) => <div key={side} className="min-w-0">
+          {(sourceOnly ? ['source'] as const : ['source', 'target'] as const).map((side) => <div key={side} className="min-w-0">
             <h4 className="text-sm font-medium text-[var(--cm-ink)]">{side === 'source' ? (zh ? '备份源' : 'Backup source') : (zh ? '隔离目标' : 'Isolated target')}
               {profile.side === side && (zh ? '（当前）' : ' (current)')}</h4>
             <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 py-1 text-sm text-[var(--cm-text)]">

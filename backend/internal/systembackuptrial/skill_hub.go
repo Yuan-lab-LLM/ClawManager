@@ -34,7 +34,7 @@ func (p trialEnvironment) validSkillHubBackup() bool {
 		return false
 	}
 	claim := p.Target.SkillHubClaim
-	if !p.Source.SkillHubBackup {
+	if !p.Source.SkillHubBackup || p.sourceOnly() {
 		return claim == ""
 	}
 	if claim == "" || len(validation.IsDNS1123Subdomain(claim)) != 0 || claim == p.Target.ArtifactClaim || claim == p.Target.WorkspaceClaim {

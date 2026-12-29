@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	domain "clawreef/internal/systembackuptrial/records"
 	"github.com/gin-gonic/gin"
 	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
@@ -139,14 +140,32 @@ func (s *Service) handleActivateRuntime(c *gin.Context) {
 		return
 	}
 	team := bundle.manifest.isTeamBackup()
+	lite, hasGateway := bundle.manifest.Lite != nil, domain.HasTrialAIGateway(bundle.snapshot)
 	bundle.clearContent()
-	database, err := s.databaseConfig("RESTORE_READ")
+	reader, database, err := s.checkedRestoreReader(ctx, profile.Target)
 	if err != nil {
+		if errors.Is(err, errRestoreMigrations) || errors.Is(err, errRestoreMigrationRead) {
+			c.JSON(http.StatusConflict, gin.H{"code": category(err)})
+			return
+		}
 		c.JSON(http.StatusServiceUnavailable, gin.H{"code": "trial_activation_unavailable"})
 		return
 	}
+	reader.Close()
+	if s.value("GATEWAY_REUSE") != "" {
+		target := domain.DrillTarget{Database: database, ServerUUID: s.value("RESTORE_UUID"), CheckIsolation: func(ctx context.Context) error { return ctx.Err() }}
+		if !lite {
+			err = errGatewayReuse
+		} else {
+			_, err = s.prepareGatewayReuse(ctx, nil, target, id, profile.Target, nil, hasGateway)
+		}
+		if err != nil {
+			c.JSON(http.StatusConflict, gin.H{"code": "trial_gateway_reuse_unavailable"})
+			return
+		}
+	}
 	request.taskID = task.ID
-	if err := s.activateRuntimeDeployment(ctx, profile, database.DBName, id, request, team); err != nil {
+	if err := s.activateRuntimeDeployment(ctx, profile, database, id, request, team); err != nil {
 		if errors.Is(err, errTrialActivationWorkspace) {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"code": "trial_activation_workspace_unavailable"})
 			return
@@ -164,7 +183,8 @@ func (s *Service) activateRuntimeDeployment(ctx context.Context, profile trialEn
 	if err != nil {
 		return err
 	}
-	if team {
+	planJSON := s.value("RUNTIME_POOLS")
+	if team || planJSON != "" {
 		// Model and pool availability is checked when starting a member. The
 		// restored management entry must be usable to configure those dependencies.
 		client, err := coreclient.NewForConfig(config)
@@ -172,6 +192,14 @@ func (s *Service) activateRuntimeDeployment(ctx context.Context, profile trialEn
 			return err
 		}
 		claims := client.PersistentVolumeClaims(target.Namespace)
+		if planJSON != "" {
+			// Never activate a previous registration against a rotated workspace.
+			var plan restoredPoolPlan
+			claim, err := claims.Get(ctx, target.WorkspaceClaim, meta.GetOptions{})
+			if err != nil || json.Unmarshal([]byte(planJSON), &plan) != nil || plan.WorkspaceUID != string(claim.UID) || plan.Volume != claim.Spec.VolumeName {
+				return errTrialActivationWorkspace
+			}
+		}
 		if checkRestoreStartVolume(ctx, claims, target.WorkspaceClaim, target.WorkspaceStorageClass, "lite").Code != "workspace_bound" {
 			return errTrialActivationWorkspace
 		}
@@ -271,38 +299,7 @@ func runtimeDeploymentPatch(profile trialEnvironment, deployment *apps.Deploymen
 			return nil, errConfig
 		}
 	}
-	values := []core.EnvVar{
-		{Name: "DB_NAME", Value: database},
-		{Name: "K8S_NAMESPACE", Value: namespace},
-		{Name: "RUNTIME_NAMESPACE", Value: namespace},
-		{Name: "K8S_STORAGE_CLASS", Value: target.InstanceStorageClass},
-		{Name: "K8S_INSTANCE_STORAGE_CLASS", Value: target.InstanceStorageClass},
-		{Name: "K8S_WORKSPACE_STORAGE_CLASS", Value: target.InstanceStorageClass},
-		{Name: "RUNTIME_WORKSPACE_ROOT", Value: workspace},
-		{Name: "RUNTIME_WORKSPACE_PVC_CLAIM", Value: target.WorkspaceClaim},
-		{Name: "RUNTIME_ENABLED", Value: strconv.FormatBool(activation.EnableRuntimePools)},
-		{Name: "RUNTIME_SCHEDULER_ENABLED", Value: strconv.FormatBool(activation.EnableRuntimePools)},
-		{Name: "AUTH_ENTERPRISE_ENABLED", Value: "false"},
-		{Name: "CLAWMANAGER_NORTHBOUND_ENABLED", Value: "false"},
-		{Name: "IEISYSTEM_SSO_ENABLED", Value: "false"},
-		{Name: "SYSTEM_BACKUP_SQL_GATE_SCOPE"},
-		{Name: "SYSTEM_BACKUP_READ_SESSIONS_ENABLED", Value: "false"},
-		{Name: "SYSTEM_BACKUP_READ_LIVE_ENABLED", Value: "false"},
-		{Name: "SYSTEM_BACKUP_CONFIG_MUTATION_ENABLED", Value: "false"},
-		{Name: "SYSTEM_BACKUP_V2_EXECUTION_ENABLED", Value: "false"},
-		{Name: "SYSTEM_BACKUP_TRIAL_RUNTIME_BACKUP_ID", Value: backup},
-		{Name: "SYSTEM_BACKUP_TRIAL_RUNTIME_DSN_FILE", Value: runtimeDSNMount + "/dsn"},
-		{Name: "SYSTEM_BACKUP_TRIAL_RESTORE_TASK_ID", Value: request.taskID},
-		{Name: runtimeActivationHash, Value: activationHash(request.Proof)},
-		{Name: "SYSTEM_BACKUP_TRIAL_" + runtimeActivationDigest, Value: request.CiphertextSHA256},
-	}
-	var environment []core.EnvVar
-	for _, entry := range container.Env {
-		if !slices.ContainsFunc(values, func(value core.EnvVar) bool { return entry.Name == value.Name }) {
-			environment = append(environment, entry)
-		}
-	}
-	environment = append(environment, values...)
+	environment := activationEnvironment(container.Env, target, namespace, workspace, database, backup, request.taskID, activationHash(request.Proof), request.CiphertextSHA256)
 	const spec = "/spec/template/spec"
 	path := fmt.Sprintf("%s/containers/%d", spec, index)
 	type operation struct {
@@ -321,4 +318,40 @@ func runtimeDeploymentPatch(profile trialEnvironment, deployment *apps.Deploymen
 		patch = append(patch, operation{"add", path + "/volumeMounts/-", dsnMount})
 	}
 	return json.Marshal(append(patch, operation{"add", path + "/env", environment}))
+}
+
+func activationEnvironment(existing []core.EnvVar, target trialPlacement, namespace, workspace, database, backup, task, hash, digest string) []core.EnvVar {
+	values := []core.EnvVar{
+		{Name: "DB_NAME", Value: database},
+		{Name: "K8S_NAMESPACE", Value: namespace},
+		{Name: "RUNTIME_NAMESPACE", Value: namespace},
+		{Name: "K8S_STORAGE_CLASS", Value: target.InstanceStorageClass},
+		{Name: "K8S_INSTANCE_STORAGE_CLASS", Value: target.InstanceStorageClass},
+		{Name: "K8S_WORKSPACE_STORAGE_CLASS", Value: target.InstanceStorageClass},
+		{Name: "RUNTIME_WORKSPACE_ROOT", Value: workspace},
+		{Name: "RUNTIME_WORKSPACE_PVC_CLAIM", Value: target.WorkspaceClaim},
+		{Name: "RUNTIME_ENABLED", Value: strconv.FormatBool(target.RuntimeActivation.EnableRuntimePools)},
+		{Name: "RUNTIME_SCHEDULER_ENABLED", Value: strconv.FormatBool(target.RuntimeActivation.EnableRuntimePools)},
+		{Name: "AUTH_ENTERPRISE_ENABLED", Value: "false"},
+		{Name: "CLAWMANAGER_NORTHBOUND_ENABLED", Value: "false"},
+		{Name: "IEISYSTEM_SSO_ENABLED", Value: "false"},
+		{Name: "SYSTEM_BACKUP_SQL_GATE_SCOPE"},
+		{Name: "SYSTEM_BACKUP_READ_SESSIONS_ENABLED", Value: "false"},
+		{Name: "SYSTEM_BACKUP_READ_LIVE_ENABLED", Value: "false"},
+		{Name: "SYSTEM_BACKUP_CONFIG_MUTATION_ENABLED", Value: "false"},
+		{Name: "SYSTEM_BACKUP_V2_EXECUTION_ENABLED", Value: "false"},
+		{Name: "SYSTEM_BACKUP_TRIAL_RUNTIME_BACKUP_ID", Value: backup},
+		{Name: "SYSTEM_BACKUP_TRIAL_RUNTIME_DSN_FILE", Value: runtimeDSNMount + "/dsn"},
+		{Name: "SYSTEM_BACKUP_TRIAL_RESTORE_TASK_ID", Value: task},
+		{Name: runtimeActivationHash, Value: hash},
+		{Name: "SYSTEM_BACKUP_TRIAL_" + runtimeActivationDigest, Value: digest},
+	}
+	var environment []core.EnvVar
+	for _, entry := range existing {
+		if !slices.ContainsFunc(values, func(value core.EnvVar) bool { return entry.Name == value.Name }) {
+			environment = append(environment, entry)
+		}
+	}
+	environment = append(environment, values...)
+	return environment
 }

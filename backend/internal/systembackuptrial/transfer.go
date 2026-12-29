@@ -19,11 +19,12 @@ import (
 )
 
 const (
-	transferMediaType  = "application/x-tar"
-	handoffKind        = "clawmanager.trial-restore-handoff.v1"
-	maxTrialCiphertext = maxTrialPlaintext + 1<<20
-	maxTransferSize    = maxTrialCiphertext + 32<<10
-	maxLiteTransfer    = maxLiteCiphertext + maxLiteMetadata + 2<<20
+	transferMediaType   = "application/x-tar"
+	deferredHandoffKind = "clawmanager.trial-restore-handoff.deferred.v1"
+	handoffKind         = "clawmanager.trial-restore-handoff.v1"
+	maxTrialCiphertext  = maxTrialPlaintext + 1<<20
+	maxTransferSize     = maxTrialCiphertext + 32<<10
+	maxLiteTransfer     = maxLiteCiphertext + maxLiteMetadata + 2<<20
 )
 
 var errTransfer = errors.New("trial artifact package is invalid")
@@ -48,10 +49,13 @@ type deliveryHandoff struct {
 }
 
 func newDeliveryHandoff(p trialEnvironment, id, digest string) deliveryHandoff {
-	return deliveryHandoff{
-		Kind: handoffKind, BackupID: id, CiphertextSHA256: digest,
-		Source: deliveryPlacement(p.Source), Target: deliveryPlacement(p.Target),
+	h := deliveryHandoff{Kind: handoffKind, BackupID: id, CiphertextSHA256: digest, Source: deliveryPlacement(p.Source)}
+	if p.DeferredTarget {
+		h.Kind = deferredHandoffKind
+	} else {
+		h.Target = deliveryPlacement(p.Target)
 	}
+	return h
 }
 
 func (h deliveryHandoff) valid(p trialEnvironment) bool {
@@ -79,6 +83,63 @@ func (p trialEnvironment) deliveryLimit() int64 {
 	return maxTransferSize
 }
 
+// ExportDeferred reconstructs a delivery from a preserved source volume.
+// No source database, Kubernetes API, or decryption key is needed.
+func (s *Service) ExportDeferred(ctx context.Context, id string, dst io.Writer) error {
+	p, err := s.environmentProfile()
+	if err != nil || !p.sourceOnly() || !taskID.MatchString(id) {
+		return errConfig
+	}
+	return s.streamDelivery(ctx, p, id, nil, func(_ int64, write func(io.Writer) error) error { return write(dst) })
+}
+
+// Keep offline exports and remotely stored packages byte-for-byte compatible.
+func (s *Service) streamDelivery(ctx context.Context, p trialEnvironment, id string, expected *historyEntry, send func(int64, func(io.Writer) error) error) error {
+	root, err := s.readerRoot()
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	meta, raw, err := (storage{reader: root}).metadataBytes(id)
+	if err != nil || !decodeDeliveryJSON(raw, &meta) {
+		return errTransfer
+	}
+	h := newDeliveryHandoff(p, id, meta.Receipt.SHA256)
+	if !h.valid(p) || !h.matchesArtifact(meta, p) {
+		return errTransfer
+	}
+	header, err := json.Marshal(h)
+	if err != nil {
+		return err
+	}
+	size := tarEntrySize(int64(len(header))) + tarEntrySize(int64(len(raw))) + tarEntrySize(meta.Receipt.Size) + 1024
+	payload := meta.Receipt.Size
+	lite := ""
+	if meta.Lite != nil {
+		lite = meta.Lite.SHA256
+		size += tarEntrySize(meta.Lite.Size)
+		payload += meta.Lite.Size
+	}
+	if expected != nil && (expected.Digest != h.CiphertextSHA256 || expected.LiteDigest != lite || expected.Bytes != payload) {
+		return errReadback
+	}
+	ciphertext, err := staging.OpenFile(ctx, root, meta.Receipt)
+	if err != nil {
+		return err
+	}
+	defer ciphertext.Close()
+	var parts []deliveryPart
+	if meta.Lite != nil {
+		file, err := openLitePart(root, *meta.Lite)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		parts = append(parts, deliveryPart{*meta.Lite, file})
+	}
+	return send(size, func(dst io.Writer) error { return writeDelivery(dst, h, meta.Receipt, raw, ciphertext, parts...) })
+}
+
 func (s *Service) handleExport(c *gin.Context) {
 	id := c.Param("id")
 	digests, _ := c.GetQueryArray("expected_ciphertext_sha256")
@@ -90,6 +151,8 @@ func (s *Service) handleExport(c *gin.Context) {
 }
 
 func (s *Service) exportDelivery(c *gin.Context, id, digest string) {
+	s.archiveMu.RLock()
+	defer s.archiveMu.RUnlock()
 	ctx := c.Request.Context()
 	environment := s.environment(ctx, false)
 	if environment.Profile == nil || environment.missing("source") != "" {
@@ -129,7 +192,11 @@ func (s *Service) exportDelivery(c *gin.Context, id, digest string) {
 	c.Header("Content-Type", transferMediaType)
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.Header("Cache-Control", "no-store")
-	_ = writeDelivery(c.Writer, handoff, meta.Receipt, raw, ciphertext, parts...)
+	if err := writeDelivery(c.Writer, handoff, meta.Receipt, raw, ciphertext, parts...); err != nil || ctx.Err() != nil {
+		if e := requestAudit(c); e != nil {
+			e.Result = "failed"
+		}
+	}
 }
 
 type deliveryPart struct {
@@ -209,10 +276,8 @@ func tarEntrySize(size int64) int64 {
 	return 512 + ((size + 511) / 512 * 512)
 }
 
-func receiveDelivery(ctx context.Context, root *os.Root, expected trialEnvironment, input io.Reader) (deliveryHandoff, error) {
+func readDeliveryHandoff(bundle *tar.Reader, expected trialEnvironment) (deliveryHandoff, error) {
 	var handoff deliveryHandoff
-	stream := &deliveryReader{Reader: input}
-	bundle := tar.NewReader(stream)
 	if _, err := checkedDeliveryEntry(bundle, "handoff.json", 16<<10); err != nil {
 		return handoff, err
 	}
@@ -220,6 +285,17 @@ func receiveDelivery(ctx context.Context, root *os.Root, expected trialEnvironme
 	if err != nil || !decodeDeliveryJSON(manifest, &handoff) || !handoff.valid(expected) {
 		return handoff, errTransfer
 	}
+	return handoff, nil
+}
+
+func receiveDelivery(ctx context.Context, root *os.Root, expected trialEnvironment, input io.Reader) (deliveryHandoff, error) {
+	stream := &deliveryReader{Reader: input}
+	bundle := tar.NewReader(stream)
+	handoff, err := readDeliveryHandoff(bundle, expected)
+	if err != nil {
+		return handoff, err
+	}
+	manifestSize := stream.count - 512
 	receiptName := handoff.BackupID + ".receipt"
 	if _, err := checkedDeliveryEntry(bundle, receiptName, 2048); err != nil {
 		return handoff, err
@@ -255,7 +331,7 @@ func receiveDelivery(ctx context.Context, root *os.Root, expected trialEnvironme
 		return handoff, errTransfer
 	}
 	parts := []staging.Receipt{actual}
-	expectedSize := tarEntrySize(int64(len(manifest))) + tarEntrySize(int64(len(raw))) + tarEntrySize(size) + 1024
+	expectedSize := tarEntrySize(manifestSize) + tarEntrySize(int64(len(raw))) + tarEntrySize(size) + 1024
 	if meta.Lite != nil {
 		part := *meta.Lite
 		h, err := bundle.Next()
